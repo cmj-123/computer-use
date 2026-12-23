@@ -1,0 +1,10 @@
+/.build/
+/bin/
+/obj/
+/.vs/
+*.user
+*.suo
+*.log
+.env
+.env.*
+settings.local.json
