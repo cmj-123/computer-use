@@ -32,7 +32,7 @@ namespace ComputerUse
 
         public async Task<string> TranscribeAsync(IList<AudioFrame> frames, CancellationToken token)
         {
-            byte[] wav = AudioWav.Encode(frames);
+            byte[] wav = AudioWav.Encode(SpeechAudio.WithPadding(SpeechAudio.Enhance(frames)));
             if (wav.Length == 0) return "";
             string root = settings.BaseUrl.TrimEnd('/');
             if (root.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)) root = root.Substring(0, root.Length - 3).TrimEnd('/');

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -25,6 +26,33 @@ namespace ComputerUse
         const int VK_ESCAPE = 0x1B, WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14, WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104;
         const int WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207;
         const uint LLMHF_INJECTED = 0x1;
+        static readonly HashSet<ushort> heldKeys = new HashSet<ushort>();
+        static int heldButtons;
+        static readonly object inputGate = new object();
+        internal static int HeldInputs { get { lock (inputGate) return heldKeys.Count + (heldButtons != 0 ? 1 : 0); } }
+
+        // Releases any key or mouse button left down by an interrupted action.
+        // Normal paths already send their own key-up / mouse-up; this is the
+        // cancellation safety net. Nothing is sent when nothing is held.
+        internal static void ReleaseAll()
+        {
+            ushort[] keys; int buttons;
+            lock (inputGate)
+            {
+                keys = new ushort[heldKeys.Count];
+                heldKeys.CopyTo(keys);
+                heldKeys.Clear();
+                buttons = heldButtons;
+                heldButtons = 0;
+            }
+            foreach (ushort vk in keys)
+            {
+                try { Send(new INPUT { Type = INPUT_KEYBOARD, Data = new InputUnion { Keyboard = new KEYBDINPUT { wVk = vk, dwFlags = KEYEVENTF_KEYUP } } }); }
+                catch (Exception) { }
+            }
+            if ((buttons & 1) != 0) { try { SendMouseRaw(0, 0, 0, MOUSEEVENTF_LEFTUP); } catch (Exception) { } }
+            if ((buttons & 2) != 0) { try { SendMouseRaw(0, 0, 0, MOUSEEVENTF_RIGHTUP); } catch (Exception) { } }
+        }
 
         [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
         [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
@@ -240,6 +268,18 @@ namespace ComputerUse
 
         static void SendMouse(int dx, int dy, int data, uint flags)
         {
+            lock (inputGate)
+            {
+                if ((flags & MOUSEEVENTF_LEFTDOWN) != 0) heldButtons |= 1;
+                if ((flags & MOUSEEVENTF_RIGHTDOWN) != 0) heldButtons |= 2;
+                if ((flags & MOUSEEVENTF_LEFTUP) != 0) heldButtons &= ~1;
+                if ((flags & MOUSEEVENTF_RIGHTUP) != 0) heldButtons &= ~2;
+            }
+            SendMouseRaw(dx, dy, data, flags);
+        }
+
+        static void SendMouseRaw(int dx, int dy, int data, uint flags)
+        {
             var item = new INPUT { Type = INPUT_MOUSE, Data = new InputUnion { Mouse = new MOUSEINPUT { dx = dx, dy = dy, mouseData = (uint)data, dwFlags = flags } } };
             Send(item);
         }
@@ -268,6 +308,7 @@ namespace ComputerUse
             }
             var input = new INPUT { Type = INPUT_KEYBOARD, Data = new InputUnion { Keyboard = new KEYBDINPUT { wVk = vk, dwFlags = up ? KEYEVENTF_KEYUP : 0 } } };
             Send(input);
+            lock (inputGate) { if (up) heldKeys.Remove(vk); else heldKeys.Add(vk); }
         }
 
         static void SendText(string text, Action cancelled)

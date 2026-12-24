@@ -12,8 +12,35 @@ namespace ComputerUse
         long sequence;
         int voiced, quiet;
         bool discard;
+        readonly Queue<double> recent = new Queue<double>();
         public event Action Started;
         public event Action Dropped;
+
+        // Snapshot of the unfinished utterance for partial transcription while
+        // the person keeps speaking.
+        internal IList<AudioFrame> Current
+        {
+            get { return pending.Count == 0 ? null : new List<AudioFrame>(pending); }
+        }
+
+        // Track the quietest recent frame (last 4 s) as the ambient floor. The
+        // cap keeps even low-level speech detectable, while a noisy room lifts
+        // the start threshold above its own background instead of pinning the
+        // segment open forever.
+        internal static double Threshold(double ambient)
+        {
+            double value = 110.0 + Math.Max(0, ambient) * 1.15;
+            return value > 700.0 ? 700.0 : value;
+        }
+
+        double Ambient(double rms)
+        {
+            recent.Enqueue(rms);
+            while (recent.Count > 40) recent.Dequeue();
+            double min = Double.MaxValue;
+            foreach (double value in recent) if (value < min) min = value;
+            return recent.Count == 0 ? 0 : min;
+        }
 
         public IList<AudioFrame> Next(IList<AudioFrame> frames)
         {
@@ -23,7 +50,8 @@ namespace ComputerUse
                 if (frame.Sequence <= sequence) continue;
                 if (frame.Sequence != sequence + 1) Drop();
                 sequence = frame.Sequence;
-                bool speech = Rms(frame.Pcm16) >= 140;
+                double rms = Rms(frame.Pcm16);
+                bool speech = rms >= Threshold(Ambient(rms));
                 quiet = speech ? 0 : Math.Min(7, quiet + 1);
                 if (discard)
                 {

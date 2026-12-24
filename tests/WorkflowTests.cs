@@ -53,8 +53,21 @@ namespace ComputerUse.Tests
                 p.ResetPath(); IsFalse(p.Looping(a,x));
             });
             Test("Model tool selection rejects arbitrary launches and cannot escape a pinned view",delegate {
-                Throws(delegate { Plan.Parse(@"{""action"":""open"",""app"":""cmd""}"); });
+                // open accepts installed/known application names at runtime;
+                // protocol validation still forbids commands, paths and extra fields.
+                Throws(delegate { Plan.Parse(@"{""action"":""open"",""app"":""cmd /c calc""}"); });
+                Throws(delegate { Plan.Parse(@"{""action"":""open"",""app"":""C:////Windows////System32////cmd.exe""}"); });
                 Throws(delegate { Plan.Parse(@"{""action"":""open"",""app"":""浏览器"",""url"":""x""}"); });
+                Equal("Visual Studio Code", Plan.Parse(@"{""action"":""open"",""app"":""Visual Studio Code""}").Text);
+                Equal("微信", Plan.Parse(@"{""action"":""open"",""app"":""微信""}").Text);
+                var progressive = new TaskProgress("任意措辞的任务");
+                IsFalse(progressive.Monitor);
+                progressive.Observe(Plan.Parse(@"{""action"":""watch""}"));
+                IsFalse(progressive.Monitor);
+                progressive.Observe(Plan.Parse(@"{""action"":""watch"",""monitor"":true}"));
+                IsTrue(progressive.Monitor);
+                var steady = new TaskProgress("帮我持续观察价格变化");
+                IsFalse(steady.Monitor);
                 var view=new ScriptedView();
                 LocalSteps(new[]{@"{""action"":""open"",""app"":""浏览器""}",@"{""action"":""done""}"},delegate(Agent a){
                     IsTrue(a.StartAsync("核对标题").Wait(4500));

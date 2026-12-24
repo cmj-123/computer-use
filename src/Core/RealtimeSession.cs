@@ -41,7 +41,7 @@ namespace ComputerUse
             return DecideAsync(task, media, ocr + "\n本地连续音频帧：" + audioFrameCount, title, previous, token);
         }
 
-        public async Task<Plan> DecideAsync(string task, RealtimeMediaWindow media, string ocr, string title, string previous, CancellationToken token, bool reason=false)
+        public async Task<Plan> DecideAsync(string task, RealtimeMediaWindow media, string ocr, string title, string previous, CancellationToken token, bool reason=false, string stateContext = null)
         {
             CancellationTokenSource local;
             lock (gate)
@@ -75,7 +75,7 @@ namespace ComputerUse
                         }
                         string mediaText = media == null ? "" : media.DescribeAudio();
                         Plan plan = await model.RequestAsync(task, images, mediaText + "\n" + ocr, title, previous, recover,
-                            local.Token,media != null && media.HasPinnedOffice,reason && !recover);
+                            local.Token,media != null && media.HasPinnedOffice,reason && !recover, stateContext);
                         local.Token.ThrowIfCancellationRequested();
                         lock (gate) latency.LastRequestMs = timer.ElapsedMilliseconds;
                         return plan;

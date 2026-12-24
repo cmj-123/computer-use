@@ -13,6 +13,7 @@ namespace ComputerUse
     {
         [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
         readonly AppSettings settings;
+        readonly UserMemory preferences;
         readonly AnnotationWindow overlay;
         readonly Agent agent;
         readonly VoiceSpeaker speaker;
@@ -31,9 +32,10 @@ namespace ComputerUse
         Point pointerDown, dragOrigin;
         ContextMenu menu;
 
-        public MainWindow(bool preview = false, bool inspect = false, AppSettings configured = null)
+        public MainWindow(bool preview = false, bool inspect = false, AppSettings configured = null, UserMemory memory = null)
         {
             previewMode = preview;
+            preferences = memory ?? new UserMemory();
             settings = preview ? new AppSettings() : configured ?? AppSettings.Load();
             speaker = preview ? new VoiceSpeaker(delegate { }) : new VoiceSpeaker { Enabled = settings.SpeechEnabled };
             Title = "Computer Use";
@@ -70,6 +72,7 @@ namespace ComputerUse
                 else if (queue.Running) PauseResume();
                 else if ((phase == Phase.Done || phase == Phase.Error) && feedback.Length > 0) ShowFeedback();
                 else if (queue.Count > 0) OpenMenu();
+                else if (numberSet != null) { ClearNumbers(true); SetState("已隐藏编号", Phase.Idle); }
                 else if (Listening) ToggleVoice();
                 else SetState("", Phase.Idle);
             };
@@ -90,12 +93,13 @@ namespace ComputerUse
             if (preview) return;
             if(settings.Independent) PackagedApps.Prepare();
             overlay = new AnnotationWindow();
-            agent = new Agent(settings, overlay) { InteractiveQuestions = true, ConversationEnabled = true };
+            agent = new Agent(settings, overlay) { InteractiveQuestions = true, ConversationEnabled = true, Memory = preferences };
             forget.Tick += delegate {
                 forget.Stop();
                 if (!queue.Running) agent.Forget();
             };
             agent.QuestionArea = () => System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle).WorkingArea;
+            agent.PointerHome = AssistantBounds;
             agent.Message += messageText => SpeakFeedback(messageText);
             agent.StateChanged += Agent_StateChanged;
             agent.SessionChanged += status => PostToUi(delegate { sessionStatus = status; Refresh(); });
@@ -105,6 +109,32 @@ namespace ComputerUse
             if (!Win32.EscapeMonitorActive)
                 SetState("全局 Esc 不可用 · 请用停止按钮",Phase.Error);
             ConfigureInputMode();
+        }
+
+        // Physical pixel bounds of the floating island capsule. The virtual
+        // mouse runs out from its nearest edge, so the launch follows the
+        // window wherever the user dragged it. Safe to call from any thread.
+        internal System.Drawing.Rectangle AssistantBounds()
+        {
+            try
+            {
+                if (Dispatcher.CheckAccess())
+                {
+                    var body = island.Body;
+                    if (body == null || body.ActualWidth < 1 || body.ActualHeight < 1) return System.Drawing.Rectangle.Empty;
+                    Point a = body.PointToScreen(new Point(0, 0));
+                    Point b = body.PointToScreen(new Point(body.ActualWidth, body.ActualHeight));
+                    int cw = (int)Math.Round(b.X - a.X), ch = (int)Math.Round(b.Y - a.Y);
+                    return cw < 2 || ch < 2 ? System.Drawing.Rectangle.Empty :
+                        new System.Drawing.Rectangle((int)Math.Round(a.X), (int)Math.Round(a.Y), cw, ch);
+                }
+                var rect = WindowSurface.Rect(new WindowInteropHelper(this).Handle);
+                if (rect.Width < 4 || rect.Height < 4) return System.Drawing.Rectangle.Empty;
+                double sx = rect.Width / 340.0, sy = rect.Height / 104.0;
+                return new System.Drawing.Rectangle(rect.Left + (int)Math.Round(16 * sx), rect.Top + (int)Math.Round(12 * sy),
+                    Math.Max(2, (int)Math.Round(308 * sx)), Math.Max(2, (int)Math.Round(46 * sy)));
+            }
+            catch (InvalidOperationException) { return System.Drawing.Rectangle.Empty; }
         }
 
         void ConfigureInputMode()
@@ -254,6 +284,7 @@ namespace ComputerUse
         {
             string text = island.Input.Text;
             if (String.IsNullOrWhiteSpace(text)) return;
+            if (TryMemoryCommand(text)) { island.Input.Clear(); return; }
             if (!replace && phase == Phase.Asking && queue.Running)
             {
                 if (Reply(text)) island.Input.Clear();
@@ -263,6 +294,48 @@ namespace ComputerUse
             if (!replace && TryAmend(text)) { island.Input.Clear(); return; }
             island.Input.Clear();
             Submit(text, replace);
+        }
+
+        // Explicit local memory management commands (remember / show / correct
+        // / forget / clear). Ordinary task text never enters this path.
+        bool TryMemoryCommand(string text)
+        {
+            string reply;
+            if (!MemoryCommands.TryHandle(text, preferences, out reply)) return false;
+            if (String.IsNullOrEmpty(reply)) return false;
+            if (previewMode) { SetState(reply, Phase.Idle); return true; }
+            if (Listening) StopVoice();
+            speaker.Speak(reply);
+            if (queue.Running)
+            {
+                message = reply;
+                Refresh();
+            }
+            else
+            {
+                SetState(reply.Length > 80 ? reply.Substring(0, 78) + "…" : reply, Phase.Idle);
+                if (reply.Length > 90) new PromptWindow(null, reply) { Owner = this }.Show();
+            }
+            return true;
+        }
+
+        // Mid-task natural steering: the sentence itself is the new constraint
+        // (no leading “补充” required). Same revision/Amendment path as above.
+        bool TrySteer(string text)
+        {
+            if (!queue.Running || !settings.Independent || phase == Phase.Asking) return false;
+            string detail = (text ?? "").Trim();
+            if (String.IsNullOrWhiteSpace(detail.TrimEnd('。','！','.', '!','？','?','，',','))) return false;
+            if (queue.Active.Length + 6 + detail.Length > 4000)
+            {
+                SetState("修改后超过 4000 字，请精简", phase);
+                return true;
+            }
+            if (!previewMode && starting == null && !agent.Amend(detail)) return false;
+            queue.Supplement(detail);
+            speaker.Stop();
+            SetState("已改为 · 重新核对", phase == Phase.Paused ? Phase.Paused : Phase.Thinking);
+            return true;
         }
 
         bool TryAmend(string text)
@@ -301,6 +374,19 @@ namespace ComputerUse
 
         void Submit(string text, bool replace)
         {
+            if (TryMemoryCommand(text)) return;
+            if (TryNumberCommand(text)) return;
+            ClearNumbers(true);
+            if (TryWorkflowCommand(text)) return;
+            if (!previewMode)
+            {
+                string blocked;
+                if (!ProviderCapabilities.Default.CanRunScreen(settings, out blocked))
+                {
+                    SetState(blocked, Phase.Error);
+                    return;
+                }
+            }
             WindowSurface origin=null;
             if (!previewMode && settings.Independent && selected.Count==0 && settings.Display.Length==0)
             {
@@ -354,7 +440,13 @@ namespace ComputerUse
                 forget.Stop();
                 try
                 {
-                    if (agent.TryContinue(queue.Active))
+                    if (pendingWorkflow != null)
+                    {
+                        PendingWorkflowRun run = pendingWorkflow;
+                        pendingWorkflow = null;
+                        await agent.StartWorkflowAsync(run.Definition, run.Args);
+                    }
+                    else if (agent.TryContinue(queue.Active))
                         SetState("接着上次的结果 · 核对窗口",Phase.Seeing);
                     else if (settings.Independent && selected.Count==0 && settings.Display.Length==0 &&
                         (agent.View is DesktopSource || agent.View is WindowSource))
@@ -407,6 +499,8 @@ namespace ComputerUse
 
         void StopAll()
         {
+            ClearNumbers(true);
+            pendingWorkflow = null;
             queue.Stop();
             if(starting!=null) starting.Cancel();
             if (previewMode) FinishPreview(false);

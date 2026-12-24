@@ -19,12 +19,12 @@ namespace ComputerUse
             app.Startup+=async delegate {
                 var overlay=new AnnotationWindow();
                 Agent agent=null;
+                TaskBrowser web=null;
                 try
                 {
                     var cfg=Settings();
                     cfg.VisionMaxWidth=1400;
                     cfg.Mode="independent";
-                    TaskBrowser web;
                     if(chosen!=0)
                     {
                         var windows=WindowSurface.Visible(Win32.VirtualScreen,true).FindAll(w=>w.Pid==chosen && AppLaunch.IsApp(w,"edge"));
@@ -41,10 +41,11 @@ namespace ComputerUse
                     Win32.StartEscapeMonitor();
                     agent.BeforeIndependentInput=(p,d,label)=>{
                         if(d.Surface.Root!=web.Window.Root || d.Surface.Pid!=web.Window.Pid || (chosen!=0 && p.Action!="scroll") ||
-                            !Regex.IsMatch(p.Action,"^(click|scroll|key|type)$") ||
+                            !Regex.IsMatch(p.Action,"^(click|scroll|key|type|move|wait|zoom|mark|label|draw|erase|clear|delayed_capture)$") ||
                             Regex.IsMatch((p.Target??"")+p.Note,"下载|购买|下单|扫码登录|提交订单|注册|付款|发送消息|支付|download|sign in",RegexOptions.IgnoreCase))
                             throw new TargetChanged("仅允许在独立窗口查看公开页面");
                     };
+                    agent.IndependentAction+=(p,label)=>Log("ACTION "+p.Action+" "+p.Describe()+(p.Note.Length>0?" · "+p.Note:"")+" → "+label);
                     agent.StateChanged+=(s,t)=>{
                         if(s==Phase.Thinking || s==Phase.Acting || s==Phase.Error || s==Phase.Asking || s==Phase.Done || t.StartsWith("重新定位") || t.StartsWith("重新核对") || t.StartsWith("已找回"))
                             Log(s+" "+t);
@@ -53,7 +54,7 @@ namespace ComputerUse
                     };
                     var run=agent.StartAsync(goal);
                     long cancelledAt=0, priorCalls=0;
-                    while(!run.IsCompleted && agent.Latency.Requests<=18)
+                    while(!run.IsCompleted && agent.Latency.Requests<=30)
                     {
                         if(testAmendment!=null && agent.Latency.Requests>=2 && agent.RequestInFlight)
                         {
@@ -81,6 +82,12 @@ namespace ComputerUse
                     }
                     if(!run.IsCompleted) {agent.Stop();await run;}
                     Log("decisions="+agent.Latency.Requests+" evidence="+agent.VerifiedSignals+" recovery="+agent.RecoveryCount);
+                    var ledger = agent.LastMission == null ? null : agent.LastMission.View();
+                    if (ledger != null)
+                    {
+                        Log("LEDGER steps=" + ledger.TotalSteps + " status=" + ledger.Status + " " + agent.LastMission.DeliverySummary());
+                        foreach (var row in ledger.Actions) Log("STEP " + row);
+                    }
                     Uri current;
                     if(!assisted && Uri.TryCreate(TaskBrowser.Current(web.Window),UriKind.Absolute,out current) && current.Scheme=="https")
                         Log("Page "+current.GetLeftPart(UriPartial.Path));
@@ -113,6 +120,11 @@ namespace ComputerUse
                 finally
                 {
                     if(agent!=null) {Win32.EscapePressed-=agent.Stop;agent.Dispose();}
+                    if(web != null && web.Window != null && web.Window.Pid != 0)
+                    {
+                        try { using (var proc = System.Diagnostics.Process.GetProcessById((int)web.Window.Pid)) if (!proc.HasExited) proc.Kill(); }
+                        catch (Exception) { }
+                    }
                     Win32.StopEscapeMonitor();
                     overlay.Close();
                     app.Shutdown();

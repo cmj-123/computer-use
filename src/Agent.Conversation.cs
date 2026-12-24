@@ -10,6 +10,7 @@ namespace ComputerUse
         internal bool ConversationEnabled;
         internal bool HasContext { get { return history.Available; } }
         bool revised, checkContinuation;
+        string revisionNote = "";
         internal bool LoginPending { get; private set; }
 
         internal void Forget()
@@ -118,6 +119,7 @@ namespace ComputerUse
             if (next.Length > 4000) return false;
             task = next;
             revised = true;
+            revisionNote = detail.Trim();
             Interlocked.Increment(ref revision);
             if (locating != null) locating.Cancel();
             realtime.Interrupt();
@@ -136,6 +138,9 @@ namespace ComputerUse
                 previous = "用户刚刚补充了要求，冲突处以最新补充为准。先按最新画面和已执行记录重新规划。上一动作可能已送达，禁止盲目重复。";
                 independent = new IndependentInput(ExplorerTarget.CopyRequested(task),task);
                 progress.Revise(task);
+                CancelCapture("目标已修改");
+                if (mission != null) mission.Revise(task, revisionNote);
+                revisionNote = "";
                 GoalCount = 0;
             }
             else
@@ -146,6 +151,7 @@ namespace ComputerUse
             hintFrame = blockedFrame = null;
             recognizedImage = null;
             cachedHints = lastInput = lastImage = "";
+            ClearZoom();
             stalled = changedResults = repeated = 0;
             verifyOnce = false;
         }

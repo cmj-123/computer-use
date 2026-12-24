@@ -11,7 +11,7 @@ $compiler = Join-Path $fx 'csc.exe'
 $sources = @(Get-ChildItem (Join-Path $root 'src') -Recurse -Filter '*.cs' | ForEach-Object FullName)
 $references = @(
   'Microsoft.CSharp.dll',
-  'System.Net.Http.dll','System.Web.Extensions.dll','System.Drawing.dll','System.Windows.Forms.dll',
+  'System.Net.Http.dll','System.Security.dll','System.Web.Extensions.dll','System.Drawing.dll','System.Windows.Forms.dll',
   'System.Runtime.WindowsRuntime.dll','System.Runtime.InteropServices.WindowsRuntime.dll',
   'System.Runtime.dll','WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll','System.Xaml.dll','System.Speech.dll'
 ) | ForEach-Object { '/reference:' + $_ }
@@ -39,7 +39,8 @@ $common = @('/nologo','/utf8output','/codepage:65001','/langversion:5','/platfor
   ('/win32manifest:' + (Join-Path $root 'src\app.manifest')),
   ('/resource:' + (Join-Path $root 'src\UI\Dialog.xaml') + ',Dialog.xaml'),
   ('/resource:' + (Join-Path $root 'src\UI\Menu.xaml') + ',Menu.xaml'),
-  ('/resource:' + (Join-Path $root 'src\UI\Shell.xaml') + ',Shell.xaml'))
+  ('/resource:' + (Join-Path $root 'src\UI\Shell.xaml') + ',Shell.xaml'),
+  ('/resource:' + (Join-Path $root 'src\UI\Glass.xaml') + ',Glass.xaml'))
 if ($LiveTest) {
   $live = @(Get-ChildItem (Join-Path $root 'tests\live') -Filter '*.cs' | ForEach-Object FullName)
   $inputs = @($common) + @($references) + @('/target:exe','/main:ComputerUse.LiveProbe',"/out:$out\ComputerUse.exe") + $sources + $live

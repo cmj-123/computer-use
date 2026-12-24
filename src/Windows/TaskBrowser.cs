@@ -42,7 +42,7 @@ namespace ComputerUse
             char value=matches[matches.Count-1].Groups[1].Value[0];
             return value=='两'?2:Char.IsDigit(value)?value-'0':"一二三四五六七八九".IndexOf(value)+1;
         }
-        internal static string CheckReport(Plan plan,string controls,string request="")
+        internal static string CheckReport(Plan plan,string controls,string request="",string verified="")
         {
             if(plan.Evidence.Length<2) return "需要逐字引用可见结果的短标题或编号";
             if(Regex.IsMatch(request,@"(?:给出|附上?|列出|包含|带上|和|及|与|返回|提供|要有)[^，,。！？\n]{0,12}(?:链接|网址)|\b(?:with|include|give|and)\s+(?:the\s+)?(?:links?|urls?)\b",RegexOptions.IgnoreCase) &&
@@ -61,15 +61,25 @@ namespace ComputerUse
                 {
                     string marker="出处 "+link.Value.TrimEnd('.')+"；";
                     int pos=controls.IndexOf(marker,StringComparison.Ordinal);
-                    if(pos<0) return "链接与当前可见出处不符，请逐字复制或省略未验证的链接";
-                    if(!controls.Contains("当前页面"+marker)) entries.Add(marker);
-                    found=true;
-                    foreach(Match price in prices)
+                    if(pos>=0)
                     {
-                        string label="标价 "+price.Value+"；";
-                        if(!controls.Substring(pos+marker.Length).StartsWith(label,StringComparison.Ordinal))
-                            return "标价与该条目不符，请核对小数和对应链接";
+                        if(!controls.Contains("当前页面"+marker)) entries.Add(marker);
+                        found=true;
+                        foreach(Match price in prices)
+                        {
+                            string label="标价 "+price.Value+"；";
+                            if(!controls.Substring(pos+marker.Length).StartsWith(label,StringComparison.Ordinal))
+                                return "标价与该条目不符，请核对小数和对应链接";
+                        }
                     }
+                    else if(!String.IsNullOrEmpty(verified) &&
+                        verified.IndexOf(link.Value.TrimEnd('.'),StringComparison.OrdinalIgnoreCase)>=0)
+                    {
+                        // A link verified on an earlier page of the same task
+                        // was recorded in the task state as a non-sensitive fact.
+                        found=true;
+                    }
+                    else return "链接与当前可见出处或本任务已核实记录不符，请逐字复制或省略未验证的链接";
                 }
             }
             int limit=ResultLimit(request);
@@ -281,7 +291,7 @@ namespace ComputerUse
             using(var p=Process.Start(new ProcessStartInfo(exe,arguments+(reuse?"":"--new-window ")+"\""+destination+"\""){UseShellExecute=false}))
                 child=(uint)p.Id;
             var clock=Stopwatch.StartNew();
-            while(clock.ElapsedMilliseconds<10000)
+            while(clock.ElapsedMilliseconds<20000)
             {
                 await Task.Delay(130,token);
                 check();
@@ -291,7 +301,7 @@ namespace ComputerUse
                     (url==null || clock.ElapsedMilliseconds>3000 || !Regex.IsMatch(w.Title,@"^(无标题|Untitled|正在加载|Loading|about:blank)(\s|…|\.|$)",RegexOptions.IgnoreCase))).ToArray();
                 if(candidates.Length==0) continue;
                 var targets=await Task.Run(()=>candidates.Select(w=>new {Window=w,Address=Current(w)})
-                    .Where(x=>(url==null ? Blank(x.Window,x.Address) : WebLaunch.Matches(url,x.Address)) && x.Window.Matches())
+                    .Where(x=>(url==null ? Blank(x.Window,x.Address) : WebLaunch.Matches(url,x.Address) || SameSitePending(url,x.Window,x.Address)) && x.Window.Matches())
                     .Take(2).ToArray(),token);
                 check();
                 if(targets.Length>1) throw new UserError("出现多个相同的目标页面，未接管其他窗口。");
@@ -306,6 +316,27 @@ namespace ComputerUse
             }
             throw new TargetChanged("未能核实"+(Private?"隐私":"普通")+"窗口的目标页面，未切换到其他标签");
         }
+        // A navigation that already launched the target site can take longer
+        // than the exact document URL check. Accept the same host (or a title
+        // showing that host while the address is still empty) so the loop
+        // observes the loading page instead of repeating the navigation.
+        static bool SameSitePending(Uri target,WindowSurface w,string address)
+        {
+            if(!String.IsNullOrWhiteSpace(address))
+            {
+                Uri actual;
+                if(Uri.TryCreate(address.Contains("://")?address:"https://"+address,UriKind.Absolute,out actual) &&
+                    actual.Scheme=="https" &&
+                    (actual.Host==target.Host || (target.Host.StartsWith("www.") && actual.Host==target.Host.Substring(4)) ||
+                     (actual.Host.StartsWith("www.") && target.Host==actual.Host.Substring(4)))) return true;
+                return false;
+            }
+            string host=target.Host.StartsWith("www.")?target.Host.Substring(4):target.Host;
+            string label=host.Split('.')[0];
+            return label.Length>=3 && w.Title.IndexOf(label,StringComparison.OrdinalIgnoreCase)>=0 &&
+                !Regex.IsMatch(w.Title,@"^(无标题|Untitled|正在加载|Loading|about:blank)(\s|…|\.|$)",RegexOptions.IgnoreCase);
+        }
+
         internal static bool Blank(WindowSurface w,string address)
         {
             // Edge exposes no document Value for its empty startup surface.
@@ -329,7 +360,7 @@ namespace ComputerUse
         {
             Uri uri;
             if(!Address(value,out uri)) throw new TargetChanged("只支持公开 HTTPS 阅读页面");
-            if(visited.Count>=8 || visited.Contains(uri.AbsoluteUri)) throw new TargetChanged(uri.Host+" 地址已试过或已达导航上限，换不同的搜索引擎或 ask");
+            if(visited.Count>=12 || visited.Contains(uri.AbsoluteUri)) throw new TargetChanged(uri.Host+" 地址已试过或已达导航上限，换不同的搜索引擎或 ask");
             try
             {
                 var lookup=Dns.GetHostAddressesAsync(uri.DnsSafeHost);

@@ -15,6 +15,11 @@ namespace ComputerUse.Tests
         [STAThread]
         static void Main()
         {
+            if (Array.IndexOf(Environment.GetCommandLineArgs(), "--closure-pad") >= 0)
+            {
+                ClosurePadHost.Run();
+                return;
+            }
             Test("Json accepts object and rejects duplicate", delegate
             {
                 var map = Json.Object(@"{""action"":""click"",""x"":1}");
@@ -403,6 +408,16 @@ namespace ComputerUse.Tests
             RecoveryTests();
             IndependentTests();
             GlassTests();
+            SmartUpgradesTests();
+            ProviderTests();
+            SpeechTests();
+            FlexibilityTests();
+            WorkflowSkillTests();
+            PartialVoiceTests();
+            AnnotationTests();
+            PointerTests();
+            ClosureTests();
+            EvolutionTests();
             Console.WriteLine("通过 {0} 项，失败 {1} 项。", passed, failed);
             Environment.ExitCode = failed == 0 ? 0 : 1;
         }
@@ -410,7 +425,7 @@ namespace ComputerUse.Tests
         static void Test(string name, Action body)
         {
             try { body(); passed++; Console.WriteLine("PASS " + name); }
-            catch (Exception error) { failed++; Console.WriteLine("FAIL " + name + " :: " + error.Message); }
+            catch (Exception error) { failed++; string at = error.StackTrace == null ? "" : error.StackTrace.Split('\n')[0].Trim(); Console.WriteLine("FAIL " + name + " :: " + error.Message + "  " + at); }
         }
         static void Equal<T>(T expected, T actual)
         {

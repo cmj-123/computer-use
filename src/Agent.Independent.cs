@@ -11,6 +11,7 @@ namespace ComputerUse
         IndependentInput independent;
         VirtualPointer pointer;
         readonly Queue<string> actions = new Queue<string>();
+        // Recorded successful actions, kept after completion for “记住为工作流”.
         int stalled, settleMs, changedResults;
         ScreenFrame blockedFrame;
         volatile bool waiting;
@@ -22,7 +23,7 @@ namespace ComputerUse
         internal bool WaitingForChange { get { return waiting; } }
         internal void Recheck() { waiting = false; }
 
-        internal const string ToolHint=@"可用动作 {""action"":""open"",""app"":""浏览器""}。app 仅可选 浏览器、Edge、Chrome、计算器、记事本、画图、资源管理器。根据用户目标自主选用必要工具。需要公开信息且无合适页面时优先 open 浏览器，不要点桌面图标或在无关应用输入。已定位的工具直接操作，不能重复打开。禁止在用户要求本地处理时联网。
+        internal const string ToolHint=@"可用动作 {""action"":""open"",""app"":""浏览器""}。app 为本机已安装或常见应用的名称（如 浏览器、Edge、Chrome、计算器、记事本、画图、资源管理器、微信、Visual Studio Code 等），只写名称，不带路径、参数或命令。根据用户目标自主选用必要工具。需要公开信息且无合适页面时优先 open 浏览器，不要点桌面图标或在无关应用输入。已定位的工具直接操作，不能重复打开。禁止在用户要求本地处理时联网。
 ";
         readonly HashSet<string> located=new HashSet<string>();
         internal TaskBrowser Web;
@@ -65,7 +66,7 @@ namespace ComputerUse
         }
         async Task LocateTool(Plan plan,int version,CancellationToken token)
         {
-            bool browser=plan.Text=="浏览器" || plan.Text=="Chrome" || plan.Text=="Edge";
+            bool browser=plan.Text=="浏览器" || plan.Text.Equals("Chrome",StringComparison.OrdinalIgnoreCase) || plan.Text.Equals("Edge",StringComparison.OrdinalIgnoreCase);
             if(browser && OpenIntent.LocalOnly(task)) throw new TargetChanged("用户要求本地处理，未打开浏览器");
             var source=View as WindowSource;
             var targets=new List<WindowSurface>(source==null ? new WindowSurface[0] : source.Targets);
@@ -106,12 +107,38 @@ namespace ComputerUse
             }
         }
 
-        async Task<bool> StillCurrent(ScreenFrame frame,ScreenSampler sampler,int version,CancellationToken token)
+        async Task<bool> StillCurrent(ScreenFrame frame,ScreenSampler sampler,int version,CancellationToken token,bool strictPixels = true)
         {
             DateTime now = DateTime.UtcNow;
             var fresh = await sampler.FreshAsync(now,now,token);
             Check(version,token);
-            return !fresh[fresh.Count-1].ChangedSince(frame);
+            var last = fresh[fresh.Count-1];
+            if (strictPixels) return !last.ChangedSince(frame);
+            // For final verification of a live page, window identity is the
+            // invariant; animations, counters and lazy images may keep changing.
+            // Give a short bounded settle window, then accept the latest frame.
+            if (!last.ChangedSince(frame)) return true;
+            if (View is IIsolatedSource && !WindowHints.SameWindows(frame,last)) return false;
+            // A single discrete content change means the answer was based on
+            // a stale observation and must be discarded. Continuous repaint
+            // (animations, live counters, lazy images) with stable window
+            // identity is accepted so dynamic pages can still be verified.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            ScreenFrame prior = last;
+            int changes = 0;
+            while (clock.ElapsedMilliseconds < 1200)
+            {
+                await Task.Delay(120,token);
+                now = DateTime.UtcNow;
+                var again = await sampler.FreshAsync(now,now,token);
+                Check(version,token);
+                prior = last;
+                last = again[again.Count-1];
+                if (View is IIsolatedSource && !WindowHints.SameWindows(frame,last)) return false;
+                if (last.ChangedSince(prior)) changes++;
+                else if (changes == 0) break;
+            }
+            return changes >= (View is IIsolatedSource ? 3 : 2);
         }
 
         // If a pinned application is still repainting during multiple decisions,
@@ -128,7 +155,14 @@ namespace ComputerUse
                 while (waiting)
                 {
                     Check(version,token);
-                    if(total.ElapsedMilliseconds>6000) throw new UserError("画面持续变化，暂时无法核对结果");
+                    // A live page may never be pixel-still. After the bounded
+                    // wait, continue from the latest observation instead of
+                    // failing the whole task; step/time limits still apply.
+                    if(total.ElapsedMilliseconds>6000)
+                    {
+                        State(Phase.Watching,"画面仍在变化 · 按最新画面继续核对");
+                        return;
+                    }
                     if (sampler.Unavailable) throw new FrameUnavailable();
                     var next = sampler.Latest;
                     if (next != null && next != before)
@@ -145,17 +179,26 @@ namespace ComputerUse
         internal Action<Plan,IndependentInput.Destination,string> BeforeIndependentInput { get; set; }
         internal event Action<Plan,string> IndependentAction;
         internal VirtualPointer Pointer { get { return pointer; } }
+        // Physical pixel bounds of the assistant island, supplied by the host
+        // window so the virtual mouse can run out from beside it.
+        internal Func<Rectangle> PointerHome { get; set; }
 
         void BeginIndependent()
         {
             independent = settings.Independent ? new IndependentInput(ExplorerTarget.CopyRequested(task),task) : null;
             actions.Clear();
+            trace.Clear();
             located.Clear();
             GoalCount=VerifiedSignals=RecoveryCount=0;
+            QuestionOptions=null;
+            lastResult="";
             progress=new TaskProgress(task);
             verifyOnce=false;
             stalled = changedResults = 0; settleMs = 60; blockedFrame = null;
-            if (independent != null && pointer == null && overlay != null) pointer = new VirtualPointer();
+            ClearZoom();
+            if (independent != null && pointer == null && overlay != null)
+                pointer = new VirtualPointer { Home = PointerHome };
+            BeginClosure();
         }
 
         string Progress()
@@ -185,7 +228,7 @@ namespace ComputerUse
                             break;
                         }
                         previous="画面未变化，重新核对结果，改用其他可访问入口。不要重复输入或提交。";
-                        progress.Failed(previous);
+                        FailProgress(previous);
                         RecoveryCount++; hintFrame=null;
                         State(Phase.Watching,"换方法 · 第 "+RecoveryCount+" 次");
                         break;
@@ -242,8 +285,8 @@ namespace ComputerUse
             check();
             State(Phase.Acting,plan.Note.Length == 0 ? previous : plan.Note);
             if(pointer!=null) pointer.HideMenu();
-            if (pointer != null) await pointer.Visit(target.Point,plan.Action != "move",check);
-            if (pointer != null && plan.Action == "drag") await pointer.Visit(target.End,false,check);
+            if (pointer != null) await pointer.Visit(target.Point,plan.Action != "move",check,plan.Action == "drag");
+            if (pointer != null && plan.Action == "drag") await pointer.Visit(target.End,false,check,true);
             check();
             if (sampler.Unavailable) throw new FrameUnavailable();
             if (View is IIsolatedSource && (plan.WritesText || (plan.Action == "key" && !input.FileMenu)))
@@ -299,6 +342,7 @@ namespace ComputerUse
                 check();
                 if(popup) pointer.ShowMenu(input.MenuFile==null?null:prepared);
             }
+            if (pointer != null && plan.Action == "drag") pointer.Release();
             if (pointer != null && plan.Action != "move") pointer.Describe(input.Label,target.Covered);
             if(Web!=null && Web.Window.Root==target.Surface.Root && plan.Action=="click")
             {
@@ -313,6 +357,7 @@ namespace ComputerUse
             if (plan.WritesText) previous += " 已写入";
             if(input.Label=="已选标签页" && plan.Note.Length>0) previous+=" · "+plan.Note;
             actions.Enqueue(previous.Length > 155 ? previous.Substring(0,155) : previous);
+            if (workflowSteps == null && trace.Count < 40) trace.Add(plan);
             progress.Executed(plan,frame);
             if(plan.Expected.Length>0) previous+="\n预期（待核实，非事实） "+plan.Expected;
             while (actions.Count > 20) actions.Dequeue();

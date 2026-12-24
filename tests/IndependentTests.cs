@@ -446,7 +446,7 @@ namespace ComputerUse.Tests
             });
             Test("Monitoring a static scene consumes no extra model calls and resumes on a changed frame",delegate {
                 var view = new ScriptedView();
-                LocalSteps(new [] { @"{""action"":""watch""}", @"{""action"":""done""}" },delegate(Agent agent) {
+                LocalSteps(new [] { @"{""action"":""watch"",""monitor"":true}", @"{""action"":""done""}" },delegate(Agent agent) {
                     var running = agent.StartAsync("watch");
                     IsTrue(SpinWait.SpinUntil(()=>view.Captures>=5,2000));
                     IsTrue(agent.IsRunning); Equal(1L,agent.Latency.Requests);
@@ -500,7 +500,7 @@ namespace ComputerUse.Tests
             });
             Test("Explicit recheck wakes a static watch without a pause",delegate {
                 var view = new ScriptedView();
-                LocalSteps(new [] { @"{""action"":""watch""}", @"{""action"":""done""}" }, delegate(Agent agent) {
+                LocalSteps(new [] { @"{""action"":""watch"",""monitor"":true}", @"{""action"":""done""}" }, delegate(Agent agent) {
                     var running = agent.StartAsync("test");
                     IsTrue(SpinWait.SpinUntil(()=>agent.WaitingForChange,2000));
                     IsFalse(agent.IsPaused);

@@ -1,0 +1,17 @@
+[13304:36792:1224/221559.762:ERROR:components\named_mojo_ipc_server\named_mojo_server_endpoint_connector_win.cc:200] Failed to claim pipe name plugin_browser_pipe_Default_; another process may already own it: 拒绝访问。 (0x5)
+[13304:45852:1224/221600.025:ERROR:chrome\browser\importer\edge_china_browsers\edge_qqbrowser_importer_utils_win.cc:165] QQBrowser user data path not found.
+  1335 ms  Thinking 分析目标与可用工具
+  1335 ms  about:blank - 用户配置 1 - Microsoft​ Edge
+  2316 ms  Acting 普通窗口 · 打开网页
+正在现有浏览器会话中打开。
+  4896 ms  Thinking 1/3 · 打开 PyPI requests 页面
+  4896 ms  requests · PyPI 和另外 1 个页面 - 个人 - Microsoft​ Edge
+  8260 ms  Done 已完成 · 已在 PyPI 的 requests 项目页核对：包名 requests；用途为 HTTP 库；当前页面可见最新版本为 2.34.2；页面链接为 https://pypi.org/project/requests/。
+  8344 ms  decisions=2 evidence=1 recovery=0
+  8346 ms  LEDGER steps=2 status=Completed 交付核对：已验证 打开 PyPI requests 页面；核对包名、用途与版本；给出页面链接（requests 2.34.2）；未验证 无；未完成 无
+  8346 ms  STEP 1.navigate()→成功 预期:出现 pypi.org 的 requests 项目页，含 requests 标题与版本号
+  8346 ms  STEP 2.done()→成功
+  8445 ms  Page https://pypi.org/project/requests/
+  8445 ms  Visible 
+浏览器 控件中心（整图千分比）：当前标签requests · PyPI x=387 y=25；当前页面出处 https://pypi.org/project/requests/；输入框Search PyPI x=311 y=150；按钮Search x=434 y=150；按钮Change language x=923 y=148；按钮Copy PIP instructions x=233 y=393；按钮Data verified by PyPI on May 14, 2026 › x=829 y=637；按钮PyPI data › x=755 y=853；链接PyPI x=70 y=149；链接Blog x=636 y=148；链接Docs x=702 y=148；链接Log in x=773 y=148；链接Register x=855 y=148；出处 https://pypi.org/account/register/；链接Source x=829 y=691；出处 https://github.com/psf/requests；链接Documentation x=829 y=747；出处 https://requests.readthedocs.io/；可见文字requests 2.34.2 x=494 y=269；可见文字Python HTTP for Humans. x=128 y=326；可见文字pip install requests x=124 y=393；可见文字Requests x=346 y=597；可见文字Requests x=73 y=716；可见文字 is a simple, yet elegant, HTTP library. x=236 y=716；可见文字>>> x=64 y=797；可见文字import x=100 y=797；可见文字requests x=152 y=797；可见文字>>> x=64 y=822；可见文字requests x=132 y=822；可见文字get x=174 y=822；可见文字'https://httpbin.org/basic-auth/user/pass' x=326 y=822；可见文字auth x=488 y=822；可见文字'user' x=534 y=822；可见文字'pass' x=586 y=822；可见文字)) x=612 y=822；可见文字>>> x=64 y=847；可见文字status_code x=129 y=847；可见文字200 x=64 y=871；可见文字>>> x=64 y=896；可见文字headers x=116 y=896；可见文字'content-type' x=190 y=896；可见文字'application/json; charset=utf8' x=158 y=920；可见文字>>> x=64 y=945；可见文字encoding x=119 y=945；可见文字'utf-8' x=77 y=969；可见文字Project links x=829 y=591；可见文字Data verified by PyPI on May 14, 2026  x=828 y=625；可见文字Key dates x=829 y=817；可见文字PyPI data x=750 y=851；可见文字Released: x=757 y=891；可见文字May 14, 2026 x=843 y=891；可见文字LATEST RELEASE x=785 y=930；
+  8536 ms  Evidence D:\computer-use\.build\live\result-13304.png

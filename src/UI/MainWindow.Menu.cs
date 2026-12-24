@@ -122,6 +122,10 @@ namespace ComputerUse
             else AddMonitors(menu);
             Add(menu, "清除屏幕标注", delegate { overlay.ClearMark(); }, !previewMode && overlay.IsVisible);
             Add(menu, "回到顶部居中", PositionWindow);
+            Add(menu, "记忆与偏好…", delegate {
+                if (Listening) StopVoice();
+                new MemoryWindow(preferences) { Owner = this }.ShowDialog();
+            }, !queue.Running);
             Add(menu, "设置…", delegate {
                 if (Listening) StopVoice();
                 agent.Forget();

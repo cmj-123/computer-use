@@ -1,0 +1,46 @@
+[40180:49908:1224/221733.876:ERROR:components\named_mojo_ipc_server\named_mojo_server_endpoint_connector_win.cc:200] Failed to claim pipe name plugin_browser_pipe_Default_; another process may already own it: 拒绝访问。 (0x5)
+[40180:996:1224/221734.143:ERROR:chrome\browser\importer\edge_china_browsers\edge_qqbrowser_importer_utils_win.cc:165] QQBrowser user data path not found.
+  1398 ms  Thinking 分析目标与可用工具
+  1398 ms  about:blank - 用户配置 1 - Microsoft​ Edge
+  2870 ms  Acting 普通窗口 · 打开 arXiv cs.CL 近期论文列表以查找大模型论文
+正在现有浏览器会话中打开。
+  6070 ms  Thinking 1/3 · 打开 arXiv 近期列表
+  6070 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+  6794 ms  Thinking 已收到补充 · 重新核对
+  6794 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+  6794 ms  Amended in-flight task
+  6912 ms  Thinking 重新核对目标与路径
+  6912 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+  7444 ms  First fresh request observed within 657 ms
+  9783 ms  Acting 在当前 arXiv 近期列表页查找标题含 LLM 的条目
+ 10025 ms  Thinking 分析屏幕 · 第 3 步
+ 10025 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+ 11818 ms  Watching 重新定位 · 先点击目标控件，再输入
+ 11971 ms  Thinking 重新核对目标与路径
+ 11971 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+ 14148 ms  Acting 当前为 cs.CL recent 列表，前三条标题无 LLM，继续下滚查找标题含 LLM 的论文
+ 15368 ms  ACTION scroll 向下滚动 8 格 (500, 700) · 当前为 cs.CL recent 列表，前三条标题无 LLM，继续下滚查找标题含 LLM 的论文 → 
+ 15588 ms  Thinking 分析屏幕 · 第 4 步
+ 15589 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+ 19594 ms  Acting 继续下滚近期列表，寻找标题明确含 LLM 的论文
+ 20001 ms  ACTION scroll 向下滚动 5 格 (500, 700) · 继续下滚近期列表，寻找标题明确含 LLM 的论文 → 
+ 20197 ms  Thinking 分析屏幕 · 第 5 步
+ 20198 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+ 22101 ms  Acting 向下滚动 2 格 (500, 700)。想法：[1]-[4]标题均无LLM，[5]标题被截断，向下滚2格查看[5]起的标题
+ 22463 ms  ACTION scroll 向下滚动 2 格 (500, 700) → 
+ 22647 ms  Thinking 分析屏幕 · 第 6 步
+ 22647 ms  Computation and Language 和另外 1 个页面 - 个人 - Microsoft​ Edge
+ 24543 ms  Done 已完成 · 在 arXiv cs.CL 近期列表（Thu, 24 Dec 2026）第[5]条找到标题明确含 LLM 的论文并已核对编号、标题与出处链接：Accuracy Is Stable, Answers Are Not: Characterizing and Harnessing LLM Answer (In)stability；出处链接 https://arxiv.org/abs/2612.39664 （列表编号 [5] arXiv:2612.39664）。
+ 24549 ms  decisions=8 evidence=1 recovery=2
+ 24551 ms  LEDGER steps=7 status=Completed 交付核对：已验证 打开 arXiv 近期列表；筛选四篇大模型论文；核对标题与链接（arXiv:2612.39664）；未验证 key：先点击目标控件，再输入；未完成 无
+ 24551 ms  STEP 1.navigate()→成功 预期:出现 arXiv 近期列表页面标题与论文条目
+ 24551 ms  STEP 2.plan(steps=2)→成功 预期:页内查找高亮显示某条标题含 LLM 的论文
+ 24551 ms  STEP 3.key(key=ctrl+f)→失败 预期:右上出现页内查找框
+ 24551 ms  STEP 4.scroll(x=500,y=700 delta=8)→成功 预期:出现后续编号的论文标题
+ 24551 ms  STEP 5.scroll(x=500,y=700 delta=5)→成功 预期:出现编号[5]及之后的论文标题，其中可能含 LLM
+ 24551 ms  STEP 6.scroll(x=500,y=700 delta=2)→成功 预期:出现[5]及后续论文标题，其中一条标题明确含 LLM
+ 24551 ms  STEP 7.done()→成功
+ 24630 ms  Page https://arxiv.org/list/cs.CL/recent
+ 24630 ms  Visible 
+浏览器 控件中心（整图千分比）：当前标签Computation and Language - 内存使用量 - 40.8  x=387 y=25；当前页面出处 https://arxiv.org/list/cs.CL/recent；链接Thu, 24 Dec 2026 x=116 y=134；链接Wed, 23 Dec 2026 x=118 y=152；链接Tue, 22 Dec 2026 x=116 y=169；链接Mon, 21 Dec 2026 x=117 y=186；链接Fri, 18 Dec 2026 x=112 y=204；链接new x=108 y=237；链接51-100 x=191 y=270；链接101-150 x=236 y=270；链接151-200 x=285 y=270；链接701-749 x=347 y=270；链接fewer x=239 y=287；链接more x=278 y=287；链接all x=308 y=287；链接arXiv:2612.39766  x=99 y=362；出处 https://arxiv.org/abs/2612.39766；链接pdf x=163 y=362；链接html x=193 y=362；链接other x=228 y=362；链接Yuxuan Zhang x=111 y=412；链接Yiwen Xie x=192 y=412；链接Haoxiang Cao x=272 y=412；链接Shaoyong Li x=361 y=412；链接Hao Zhang x=440 y=412；链接Dingjie Song x=519 y=412；链接Junwen Miao x=605 y=412；链接Tianlin Qu x=683 y=412；链接Xinyang Bai x=758 y=412；链接Yuxuan Wu x=836 y=412；链接Jiarong Liang x=495 y=422；链接Songcheng Cai x=154 y=432；链接Qiulin Shang x=247 y=432；链接Qiqi Lin x=316 y=432；链接Rui-Jie Zhu x=382 y=432；链接Cong Wei x=454 y=432；链接Ruoxi Ning x=524 y=432；链接Ziyang Wu x=597 y=432；链接Yubo Wang x=672 y=432；链接Cheng Luo x=747 y=432；链接Haowen Xue x=827 y=432；链接Yanfu Chen x=909 y=432；链接Yulin Qiu x=94 y=452；链接Liya Zhu x=155 y=452；链接Zonglin Wu x=222 y=452；链接Yipeng Zhu x=299 y=452；链接Xinrui Qin x=371 y=452；链接Xiangchao Chen x=458 y=452；链接Zelin Zhao x=548 y=452；链接Zining Huang x=628 y=452；链接Yueyang Wang x=721 y=452；链接Zehao Jin x=805 y=452；链接Wenlong Deng x=887 y=452；链接Jingyuan Zhang x=115 y=473；链接Mingyang Gao x=215 y=473；链接Jingzhe Ding x=306 y=473；链接Xingwei Qu x=387 y=473；链接Jiajun Shi x=459 y=473；链接Keming Wu x=531 y=473；链接Ziyan Jiang x=608 y=473；链接Weicheng Gu x=692 y=473；链接Xian Wu x=766 y=473；链接Xueguang Ma x=841 y=473；链接Wentao Ma x=502 y=483；链接Yi Lu x=108 y=493；链接Yuyu Zhang x=167 y=493；链接Jimmy Lin x=241 y=493；链接Haodong Duan x=325 y=493；链接Rui Meng x=407 y=493；链接Ge Zhang x=474 y=493；链接Dongfu Jiang x=552 y=493；链接Wenhu Chen x=639 y=493；链接Ping Nie x=712 y=493；链接Shen Yan x=774 y=493；链接Kelsey R. Allen x=857 y=493；链接this https URL x=235 y=514；出处 https://website-bench.com/；链接arXiv:2612.39723  x=99 y=568；出处 https://arxiv.org/abs/2612.39723；链接pdf x=163 y=568；链接html x=193 y=568；链接other x=228 y=568；链接Konstantinos Sarantinos x=141 y=618；链接Gregory Sarantinos x=281 y=618；链接arXiv:2612.39682  x=99 y=693；出处 https://arxiv.org/abs/2612.39682；链接pdf x=163 y=693；链接html x=193 y=693；链接other x=228 y=693；链接Talal Ashraf Butt x=116 y=743；链接Muhammad Iqbal x=225 y=743；链接arXiv:2612.39676  x=99 y=818；出处 https://arxiv.org/abs/2612.39676；链接pdf x=163 y=818；链接html x=193 y=818；链接other x=228 y=818；链接Zheng Wei Lim x=112 y=868；链接Ivan Titov x=194 y=868；链接arXiv:2612.39664  x=99 y=924；出处 https://arxiv.org/abs/2612.39664；链接pdf x=163 y=924；链接html x=193 y=924；链接other x=228 y=924；链接Leon Swazinna x=113 y=974；可见文字See today's  x=62 y=237；可见文字 changes x=144 y=237；可见文字Total of 749 entries :  x=86 y=270；可见文字1-50 x=155 y=270；可见文字... x=316 y=270；可见文字Showing up to 50 entries per page:  x=126 y=287；可见文字Thu, 24 Dec 2026 (showing first 50 of 130 entries ) x=494 y=325；可见文字[1] x=36 y=362；可见文字WebsiteBench: Can AI Agents Rebuild Websites Through Browser Exploration? x=391 y=390；可见文字Comments: x=96 y=514；可见文字 Project page:  x=162 y=514；可见文字Subjects: x=91 y=534；可见文字Computation and Language (cs.CL) x=213 y=534；可见文字; Software Engineering (cs.SE) x=388 y=534；可见文字[2] x=36 y=568；可见文字Marlin: Recurrent KV Memory for Looped Language Models x=309 y=596；可见文字Comments: x=96 y=639；可见文字 17 pages, 5 figures, 7 tables x=199 y=639；可见文字Subjects: x=91 y=659；可见文字Computation and Language (cs.CL) x=213 y=659；可见文字; Machine Learning (cs.LG) x=379 y=659；
+ 24718 ms  Evidence D:\computer-use\.build\live\result-40180.png

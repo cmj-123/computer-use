@@ -49,28 +49,39 @@ namespace ComputerUse
     {
         public const string Keys = "tab shift+tab enter escape space backspace delete left right up down home end pageup pagedown ctrl+a ctrl+c ctrl+v ctrl+f ctrl+z ctrl+s";
         public string Action { get; private set; }
-        internal string Goals="",Remember="",Evidence="",Expected="";
+        internal string Goals="",Remember="",Evidence="",Expected="",Precondition="",Constraints="",Success="",MemoryNote="";
         internal int Stage;
         public string Note { get; private set; }
+        public string Think { get; private set; }
+        public List<Plan> Steps { get; private set; }
         public string Text { get; private set; }
         public string Key { get; private set; }
         public string Cell { get; private set; }
         public string Anchor { get; private set; }
         public string Target { get; private set; }
         public string FileName { get; private set; }
+        public string[] Options { get; private set; }
         public int X { get; private set; }
         public int Y { get; private set; }
         public int X2 { get; private set; }
         public int Y2 { get; private set; }
         public int Delta { get; private set; }
         public int Ms { get; private set; }
+        public int Seconds { get; private set; }
+        public bool ExpectChange { get; private set; }
+        public bool Monitor { get; private set; }
+        public int ZoomX { get; private set; }
+        public int ZoomY { get; private set; }
+        public int ZoomW { get; private set; }
+        public int ZoomH { get; private set; }
         public bool Confirm { get; private set; }
         public bool HasPoint { get { return X >= 0; } }
         public bool WritesText { get { return Action == "type" || Action == "fill"; } }
         public bool HasEnd { get { return X2 >= 0; } }
         public List<Point> Stroke { get; private set; }
-        public bool IsAnnotation { get { return Action == "mark" || Action == "draw" || Action == "label" || Action == "clear"; } }
+        public bool IsAnnotation { get { return Action == "mark" || Action == "draw" || Action == "label" || Action == "erase" || Action == "clear"; } }
         public bool IsInput { get { return (HasPoint && !IsAnnotation) || Action == "type" || Action == "key"; } }
+        public bool IsCapture { get { return Action == "delayed_capture"; } }
 
         public static Plan Parse(string input)
         {
@@ -92,13 +103,18 @@ namespace ComputerUse
             var plan = new Plan
             {
                 Action = Read(fields, "action", 24), Note = ReadOptional(fields, "note", 800),
-                X = -1, Y = -1, X2 = -1, Y2 = -1
+                X = -1, Y = -1, X2 = -1, Y2 = -1, ExpectChange = true
             };
             if ((plan.Action == "click" || plan.Action == "double_click") && fields.ContainsKey("target"))
             {
                 plan.Target = Read(fields, "target", 128).Trim();
                 if (plan.Target.Length == 0) throw Invalid();
             }
+            plan.Think=ReadOptional(fields,"think",240);
+            plan.Precondition=ReadOptional(fields,"precondition",160);
+            plan.Constraints=ReadOptional(fields,"constraints",200);
+            plan.Success=ReadOptional(fields,"success",120);
+            plan.MemoryNote=ReadOptional(fields,"memory",160);
             plan.Goals=ReadOptional(fields,"goals",320);
             plan.Expected=ReadOptional(fields,"expect",128);
             plan.Remember=ReadOptional(fields,"remember",128);
@@ -112,12 +128,29 @@ namespace ComputerUse
             }
             switch (plan.Action)
             {
+                case "plan":
+                    var steps = Json.Get(fields, "steps") as List<object>;
+                    fields.Remove("steps");
+                    if (steps == null || steps.Count < 2 || steps.Count > 4) throw Invalid();
+                    var parsed = new List<Plan>();
+                    foreach (var item in steps)
+                    {
+                        var stepMap = item as Dictionary<string, object>;
+                        if (stepMap == null) throw Invalid();
+                        var step = Plan.Parse(Json.Encode(stepMap));
+                        if (!BatchStep(step.Action)) throw Invalid();
+                        parsed.Add(step);
+                    }
+                    plan.Steps = parsed;
+                    break;
                 case "navigate":
                     plan.Text=Read(fields,"url",1200);
                     break;
                 case "open":
-                    plan.Text=Read(fields,"app",12);
-                    if(!new[]{"浏览器","Edge","Chrome","计算器","记事本","画图","资源管理器"}.Contains(plan.Text)) throw Invalid();
+                    plan.Text=Read(fields,"app",24);
+                    // Any installed/known application name is allowed as a bare
+                    // name; never paths, arguments, URLs or shell commands.
+                    if(!System.Text.RegularExpressions.Regex.IsMatch(plan.Text,@"^[\p{L}\p{N}][\p{L}\p{N} _+\-]{0,23}$")) throw Invalid();
                     break;
                 case "fill": case "click": case "double_click": case "right_click": case "move":
                 case "drag": case "scroll": case "mark":
@@ -157,6 +190,22 @@ namespace ComputerUse
                         if (plan.Delta == 0) throw Invalid();
                     }
                     break;
+                case "zoom":
+                    plan.ZoomX = Number(fields, "x", 0, 1000);
+                    plan.ZoomY = Number(fields, "y", 0, 1000);
+                    plan.ZoomW = Number(fields, "w", ZoomDetail.MinSizePm, 1000);
+                    plan.ZoomH = Number(fields, "h", ZoomDetail.MinSizePm, 1000);
+                    if (plan.ZoomX + plan.ZoomW > 1000 || plan.ZoomY + plan.ZoomH > 1000) throw Invalid();
+                    break;
+                case "erase":
+                    plan.X = Number(fields, "x", 0, 1000);
+                    plan.Y = Number(fields, "y", 0, 1000);
+                    if (fields.ContainsKey("x2") || fields.ContainsKey("y2"))
+                    {
+                        plan.X2 = Number(fields, "x2", 0, 1000);
+                        plan.Y2 = Number(fields, "y2", 0, 1000);
+                    }
+                    break;
                 case "label":
                     plan.X = Number(fields, "x", 0, 1000);
                     plan.Y = Number(fields, "y", 0, 1000);
@@ -175,6 +224,16 @@ namespace ComputerUse
                     }
                     break;
                 case "clear": break;
+                case "delayed_capture":
+                    plan.Seconds = Number(fields, "seconds", 1, 15);
+                    if (fields.ContainsKey("expect_change"))
+                    {
+                        object flag = fields["expect_change"];
+                        fields.Remove("expect_change");
+                        if (!(flag is bool)) throw Invalid();
+                        plan.ExpectChange = (bool)flag;
+                    }
+                    break;
                 case "type":
                     plan.Text = Read(fields, "text", 400, true);
                     break;
@@ -185,11 +244,47 @@ namespace ComputerUse
                 case "wait":
                     plan.Ms = Number(fields, "ms", 80, 5000);
                     break;
-                case "watch": case "ask": case "done": break;
+                case "ask":
+                    if (fields.ContainsKey("options"))
+                    {
+                        var raw = Json.Get(fields, "options") as List<object>;
+                        fields.Remove("options");
+                        if (raw == null || raw.Count < 1 || raw.Count > 5) throw Invalid();
+                        var choices = new List<string>();
+                        foreach (var item in raw)
+                        {
+                            string option = item as string;
+                            if (option == null) throw Invalid();
+                            option = option.Trim();
+                            if (option.Length == 0 || option.Length > 20) throw Invalid();
+                            foreach (char c in option)
+                                if (Char.IsControl(c) || (c >= '\u202a' && c <= '\u202e') || (c >= '\u2066' && c <= '\u2069'))
+                                    throw Invalid();
+                            choices.Add(option);
+                        }
+                        plan.Options = choices.ToArray();
+                    }
+                    break;
+                case "watch":
+                    if (fields.ContainsKey("monitor"))
+                    {
+                        object flag = fields["monitor"];
+                        fields.Remove("monitor");
+                        if (!(flag is bool)) throw Invalid();
+                        plan.Monitor = (bool)flag;
+                    }
+                    break;
+                case "done": break;
                 default: throw Invalid();
             }
             if (fields.Count != 0) throw Invalid();
             return plan;
+        }
+
+        static bool BatchStep(string action)
+        {
+            return action == "click" || action == "double_click" || action == "type" ||
+                action == "key" || action == "scroll" || action == "wait" || action == "move";
         }
 
         internal static bool ValidCell(string cell)
@@ -251,7 +346,8 @@ namespace ComputerUse
 
         public string Fingerprint()
         {
-            return String.Join("|", Action, X, Y, X2, Y2, Key, Text, Delta, Cell, Anchor,FileName,Target);
+            return String.Join("|", Action, X, Y, X2, Y2, Key, Text, Delta, Cell, Anchor,FileName,Target,
+                ZoomX, ZoomY, ZoomW, ZoomH, Seconds, ExpectChange ? 1 : 0, Monitor ? 1 : 0);
         }
 
         public string Describe()
@@ -259,6 +355,7 @@ namespace ComputerUse
             string point = " (" + X + ", " + Y + ")";
             switch (Action)
             {
+                case "plan": return "连续执行 " + (Steps == null ? 0 : Steps.Count) + " 步";
                 case "navigate": return "访问公开网页";
                 case "open": return "定位应用 "+Text;
                 case "click": return "单击" + point;
@@ -272,10 +369,13 @@ namespace ComputerUse
                 case "fill": return "填写 “" + Text + "”";
                 case "label": return "文字标注" + point;
                 case "draw": return "画笔标注";
+                case "erase": return "擦除标注" + point;
                 case "clear": return "清除标注";
                 case "mark": return "标注" + point;
                 case "wait": return "等待 " + Ms + " ms";
                 case "watch": return "等待画面变化";
+                case "zoom": return "放大区域 (" + ZoomX + ", " + ZoomY + ") " + ZoomW + "×" + ZoomH;
+                case "delayed_capture": return "延时截图 " + Seconds + " 秒后捕获";
                 case "ask": return "需要补充";
                 default: return "完成";
             }

@@ -110,8 +110,12 @@ namespace ComputerUse
                     // click through a closed window to whatever is behind it.
                     Point p = surface.Physical(image);
                     if (!surface.Matches()) break;
-                    if(controls!=null && surface.Isolated && plan.Action=="click" && plan.Target!=null && plan.Cell==null && plan.Anchor==null)
-                        p=controls.Adjust(surface.Handle,p,plan.Target);
+                    if (surface.Isolated && plan.Action == "click" && plan.Target != null && plan.Cell == null && plan.Anchor == null)
+                    {
+                        Point? snapped = ControlLookup.LocateByName(ref client, surface, plan.Target);
+                        if (snapped.HasValue) p = snapped.Value;
+                        else if (controls != null) p = controls.Adjust(surface.Handle, p, plan.Target);
+                    }
                     if (plan.Action == "fill" && (!surface.Isolated || surface.Kind != (plan.Cell == null ? "_WwG" : "EXCEL7") ||
                         WindowSurface.DocumentPane(surface.Root) != surface.Handle))
                         throw new TargetChanged("直接填写仅支持固定的 Excel 空格或 Word 正文末尾");

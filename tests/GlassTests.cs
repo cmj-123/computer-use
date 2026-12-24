@@ -45,6 +45,9 @@ namespace ComputerUse.Tests
             if (Array.IndexOf(Environment.GetCommandLineArgs(), "--visual") >= 0)
             {
                 Test("Annotation surface draws and clears without activation", LiveAnnotations);
+                Test("Assistant island bounds place the mouse launch beside the capsule", LiveAssistantHome);
+                Test("Closure engine captures a disappearing menu on the real desktop", LiveClosureDelayedCapture);
+                Test("Virtual black mouse glides over the real desktop without focus or cursor change", LivePointer);
                 Test("Live backdrop follows light and dark test windows", LiveGlass);
             }
         }
@@ -52,6 +55,7 @@ namespace ComputerUse.Tests
         static void LiveAnnotations()
         {
             var overlay = new AnnotationWindow();
+            Window backdrop = null;
             try
             {
                 var area = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
@@ -71,8 +75,113 @@ namespace ComputerUse.Tests
                 overlay.ClearMark();
                 IsFalse(overlay.IsVisible);
                 Equal(0, canvas.Children.Count);
+
+                // Adaptive bubble tone against controlled light and dark windows.
+                var work = SystemParameters.WorkArea;
+                backdrop = new Window {
+                    WindowStyle = WindowStyle.None, Width = 420, Height = 240, Left = work.Left + 40, Top = work.Top + 40,
+                    ShowActivated = false, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, Topmost = true,
+                    Background = Brushes.White
+                };
+                backdrop.Show();
+                backdrop.UpdateLayout();
+                PumpFor(350);
+                var topLeft = backdrop.PointToScreen(new Point(0, 0));
+                var bottomRight = backdrop.PointToScreen(new Point(backdrop.ActualWidth, backdrop.ActualHeight));
+                area = new Drawing.Rectangle((int)Math.Round(topLeft.X), (int)Math.Round(topLeft.Y),
+                    (int)Math.Round(bottomRight.X - topLeft.X), (int)Math.Round(bottomRight.Y - topLeft.Y));
+                var bubble = Plan.Parse(@"{""action"":""label"",""x"":500,""y"":500,""note"":""自适应气泡""}");
+                overlay.ShowMark(bubble, bubble.Note, area);
+                overlay.UpdateLayout();
+                Equal(1, canvas.Children.Count);
+                var onLight = ((SolidColorBrush)((Border)canvas.Children[0]).Background).Color;
+                IsTrue(onLight.R < 90 && onLight.G < 90 && onLight.B < 90);
+                overlay.ClearMark();
+                backdrop.Background = new SolidColorBrush(Color.FromRgb(16, 20, 28));
+                PumpFor(350);
+                overlay.ShowMark(bubble, bubble.Note, area);
+                overlay.UpdateLayout();
+                Equal(1, canvas.Children.Count);
+                var onDark = ((SolidColorBrush)((Border)canvas.Children[0]).Background).Color;
+                IsTrue(onDark.R > 220 && onDark.G > 220 && onDark.B > 220);
+                overlay.ClearMark();
             }
-            finally { overlay.Close(); }
+            finally { if (backdrop != null) backdrop.Close(); overlay.Close(); }
+        }
+
+        static void PumpFor(int ms)
+        {
+            var frame = new DispatcherFrame();
+            var tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
+            tick.Tick += delegate { tick.Stop(); frame.Continue = false; };
+            tick.Start();
+            Dispatcher.PushFrame(frame);
+        }
+
+        // The launch point must hug the real capsule at the current DPI, no
+        // matter where the island sits on the desktop.
+        static void LiveAssistantHome()
+        {
+            var main = new MainWindow(true);
+            try
+            {
+                main.Show();
+                main.UpdateLayout();
+                var bounds = main.AssistantBounds();
+                var work = System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(main).Handle).WorkingArea;
+                IsTrue(bounds.Width > 100 && bounds.Height > 30);
+                IsTrue(work.Contains(bounds));
+                var origin = main.island.Body.PointToScreen(new Point(0, 0));
+                Equal((int)Math.Round(origin.X), bounds.Left);
+                Equal((int)Math.Round(origin.Y), bounds.Top);
+                var target = new Drawing.Point(work.Left + work.Width * 2 / 3, work.Top + work.Height / 2);
+                var launch = VirtualPointer.LaunchPoint(bounds, target);
+                IsFalse(bounds.Contains(launch));
+                IsTrue(Math.Abs(launch.X - bounds.Right) <= 30 || Math.Abs(launch.Y - bounds.Bottom) <= 30 ||
+                    Math.Abs(launch.X - bounds.Left) <= 30 || Math.Abs(launch.Y - bounds.Top) <= 30);
+            }
+            finally { main.Close(); }
+        }
+
+        // Optional interactive smoke test: a real frame on the desktop verifies
+        // that the mouse and its trail never take focus, never move the system
+        // cursor and never block hit-testing of the application underneath.
+        static void LivePointer()
+        {
+            var pointer = new VirtualPointer();
+            try
+            {
+                var work = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
+                var home = new Drawing.Rectangle(work.Left + (work.Width - 680) / 2, work.Top + 10, 680, 208);
+                pointer.Home = delegate { return home; };
+                var foreground = Win32.GetForegroundWindow();
+                var cursor = System.Windows.Forms.Cursor.Position;
+                var target = new Drawing.Point(work.Left + work.Width * 2 / 3, work.Top + work.Height * 2 / 5);
+                var samples = new System.Collections.Generic.List<Drawing.Point>();
+                var visit = VisitPumped(pointer, target, true, false, samples, null);
+                visit.GetAwaiter().GetResult();
+                IsTrue(pointer.IsVisible);
+                Equal(target, pointer.Position);
+                // The mouse must never take focus or move the hardware cursor.
+                // Only assert that when the user was not operating the desktop
+                // during the glide; otherwise the real cursor is theirs to move.
+                if (IdleMilliseconds() >= 350)
+                {
+                    Equal(foreground, Win32.GetForegroundWindow());
+                    Equal(cursor, System.Windows.Forms.Cursor.Position);
+                }
+                IsTrue(samples.Count >= 4);
+                IsTrue(pointer.TrailPoints >= 3);
+                IsTrue(pointer.TrailVisible);
+                IsFalse(Win32.OwnWindow(Win32.TargetWindow(target)));
+                pointer.Describe("可视鼠标测试", false);
+                Equal("可视鼠标测试", pointer.Caption);
+                PumpFor(900);
+                IsFalse(pointer.TrailVisible);
+                pointer.Dismiss();
+                IsFalse(pointer.IsVisible);
+            }
+            finally { pointer.Close(); }
         }
 
         // Optional interactive smoke test. Only present controlled colors and
@@ -272,7 +381,7 @@ namespace ComputerUse.Tests
                 var menu = main.BuildMenu();
                 IsFalse(((MenuItem)menu.Items[0]).IsEnabled);
                 menu.Visibility = Visibility.Visible;
-                menu.Width = 252; menu.Height = 469;
+                menu.Width = 252; menu.Height = 503;
                 var image = Render(menu, 2);
                 var row = (MenuItem)menu.Items[1];
                 Equal(34.0, row.ActualHeight);

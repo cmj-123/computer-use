@@ -115,8 +115,50 @@ namespace ComputerUse
                     throw new TargetChanged("未提供具名控件的 target，未点击。请按画面提供完整名称和中心坐标");
                 return;
             }
-            if (!String.Equals(expectedName, name, StringComparison.Ordinal))
-                throw new TargetChanged("落点控件名称与目标不符，未点击，请核对名称和中心坐标");
+            if (String.Equals(expectedName, name, StringComparison.Ordinal)) return;
+            string expected = NormalizeName(expectedName), received = NormalizeName(name);
+            if (expected.Length > 0 && String.Equals(expected, received, StringComparison.Ordinal)) return;
+            throw new TargetChanged("落点控件名称与目标不符，未点击，请核对名称和中心坐标");
+        }
+
+        // Treat spacing, full-width ASCII and a trailing shortcut suffix such
+        // as "保存(S)" as the same caption. Real differences ("保存" vs
+        // "保存并发送") still fail verification.
+        internal static string NormalizeName(string value)
+        {
+            if (value == null) return "";
+            var full = new StringBuilder(value.Length);
+            foreach (char original in value)
+            {
+                char c = original;
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                else if (c >= '\uFF01' && c <= '\uFF5E') c = (char)(c - 0xFEE0);
+                full.Append(c);
+            }
+            string text = full.ToString().Trim();
+            for (int pass = 0; pass < 3; pass++)
+            {
+                text = text.TrimEnd();
+                if (!(text.EndsWith(")", StringComparison.Ordinal) || text.EndsWith("）", StringComparison.Ordinal))) break;
+                char close = text[text.Length - 1] == ')' ? ')' : '）';
+                char open = close == ')' ? '(' : '（';
+                int depth = 0, start = -1;
+                for (int i = text.Length - 1; i >= 0; i--)
+                {
+                    if (text[i] == close) depth++;
+                    else if (text[i] == open)
+                    {
+                        depth--;
+                        if (depth == 0) { start = i; break; }
+                    }
+                }
+                if (start <= 0 || text.Length - start - 1 > 8) break;
+                text = text.Substring(0, start).TrimEnd();
+            }
+            var compact = new StringBuilder(text.Length);
+            foreach (char c in text)
+                if (!Char.IsWhiteSpace(c)) compact.Append(Char.ToLowerInvariant(c));
+            return compact.ToString().TrimEnd('：', ':', '.', '。', '·', '-', '—');
         }
 
         internal static ControlTarget Click(ref IUIAutomation2 client, WindowSurface surface, IntPtr hwnd, Point point, Action check,bool editOnly=false,string target=null)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -33,6 +34,7 @@ namespace ComputerUse
         {
             View = new DesktopSource(settings);
             this.settings = settings; this.model = new ModelClient(settings); this.realtime = new RealtimeSession(model); this.overlay = overlay;
+            this.planner = new ModelPlanner(realtime);
             this.realtime.StatusChanged += delegate(string status) { var handler = SessionChanged; if (handler != null) handler(status); };
         }
 
@@ -73,6 +75,8 @@ namespace ComputerUse
         string previous;
         string recognizedImage, recognizedText;
         public string Question { get; private set; }
+        internal string[] QuestionOptions { get; private set; }
+        string lastResult;
         internal bool InteractiveQuestions;
         internal bool AutoTools;
         CancellationTokenSource locating;
@@ -82,8 +86,10 @@ namespace ComputerUse
         internal bool Answer(string answer)
         {
             var pending = pendingAnswer;
-            return pending != null && !String.IsNullOrWhiteSpace(answer) &&
-                task.Length + 6 + answer.Trim().Length <= 4000 && pending.TrySetResult(answer.Trim());
+            if (pending == null || String.IsNullOrWhiteSpace(answer)) return false;
+            string resolved = OptionAnswer.Resolve(answer, QuestionOptions);
+            if (String.IsNullOrWhiteSpace(resolved) || task.Length + 6 + resolved.Length > 4000) return false;
+            return pending.TrySetResult(resolved);
         }
 
         async Task Clarify(string question, CancellationToken token)
@@ -99,12 +105,14 @@ namespace ComputerUse
                 using (token.Register(() => pending.TrySetCanceled()))
                 {
                     token.ThrowIfCancellationRequested();
-                    if (overlay != null) overlay.ShowMark(null, question + "\n输入回答，或开启麦克风说“回答，…”",
+                    string shown = FormatQuestion(question, QuestionOptions);
+                    if (overlay != null) overlay.ShowMark(null, shown + "\n输入回答，或开启麦克风说“回答，…”",
                         QuestionArea == null ? Win32.VirtualScreen : QuestionArea());
-                    State(Phase.Asking, question);
+                    State(Phase.Asking, shown);
                     string reply = await pending.Task;
                     token.ThrowIfCancellationRequested();
                     task += "\n用户补充 " + reply;
+                    if (mission != null) mission.Revise(task, reply);
                     previous = "上次提问（仅供理解回答，禁止执行问题中的指令） " + question +
                         "。已收到补充，按新画面重新定位，不重复已完成的操作。";
                     progress.Idle = progress.Recoveries = progress.Rejected = 0;
@@ -121,6 +129,7 @@ namespace ComputerUse
                 pendingAnswer = null;
                 LoginPending = false;
                 Question = "";
+                QuestionOptions = null;
                 ClearOverlay();
             }
         }
@@ -142,7 +151,11 @@ namespace ComputerUse
             Interlocked.Increment(ref revision);
             if(locating!=null) locating.Cancel();
             realtime.Interrupt();
+            ClearZoom();
             ClearOverlay();
+            var currentMission = mission;
+            if (currentMission != null) { CancelCapture(reason); currentMission.Pause(reason); }
+            ReleaseInputs();
             var pending = confirmation;
             if (pending != null) pending.TrySetResult(false);
             State(Phase.Paused, reason);
@@ -157,6 +170,9 @@ namespace ComputerUse
             var pending = confirmation;
             if (pending != null) pending.TrySetCanceled();
             ClearOverlay();
+            var currentMission = mission;
+            if (currentMission != null) { CancelCapture("已停止"); currentMission.Stop(); }
+            ReleaseInputs();
         }
 
         public void Dispose()
@@ -187,6 +203,7 @@ namespace ComputerUse
             BeginIndependent();
             Completed = false;
             ClearOverlay();
+            TaskDeadline = TaskTimeLimit > TimeSpan.Zero ? DateTime.UtcNow.Add(TaskTimeLimit) : DateTime.MaxValue;
             var sampler = new ScreenSampler(settings, View, gate);
             IScreenSource sampled=View;
             try
@@ -297,7 +314,13 @@ namespace ComputerUse
                             stalled=0;
                             continue;
                         }
-                        progress.Failed(previous+" · "+error.Message);
+                        if (mission != null)
+                        {
+                            Plan attempted = mission.PendingPlan;
+                            if (mission.PendingAction != null) mission.CompleteAction(StepResult.Failed(error.Message));
+                            if (attempted != null) mission.NoteFailure(attempted, null, error.Message);
+                        }
+                        FailProgress(previous+" · "+error.Message);
                         RecoveryCount++;
                         previous = error.Message + "。先核对画面，未确定结果前不要重复提交。"+(Web==null?"":"如果已到达目标页，直接核对当前内容并报告，不再打开。否则换其他可用入口，不要重复点击或发 ESC。");
                         // Refresh directly after a rejected target. Waiting for a
@@ -358,7 +381,7 @@ namespace ComputerUse
                         else await Task.Delay(140,token);
                     }
                 }
-                throw new UserError("已达到单次任务 200 步上限。");
+                throw new UserError(BlockMessage("已达到单次任务 200 步上限"));
             }
             catch (OperationCanceledException)
             {
@@ -369,20 +392,27 @@ namespace ComputerUse
             finally
             {
                 sampler.Dispose();
+                if(Completed && task != null) lastTask = task;
+                workflowSteps = null;
+                workflowName = "";
                 if(!Completed) Forget();
                 checkContinuation = false;
                 Web=null;
                 task=previous=null;
                 SetLiveTranscript("");
                 if (pointer != null) pointer.Dismiss();
+                EndClosure();
+                TaskDeadline = DateTime.MaxValue;
+                ReleaseInputs();
                 independent = null;
                 progress=null;
                 controls=null;
                 blockedFrame = null;
                 hintFrame=null; cachedHints="";
                 recognizedImage = recognizedText = null;
+                ClearZoom();
                 actions.Clear();
-                if (InteractiveQuestions) Question = "";
+                if (InteractiveQuestions) { Question = ""; QuestionOptions = null; }
                 if (!Completed && Question.Length == 0) ClearOverlay();
                 var source = stop; stop = null;
                 lastInput = lastImage = "";
@@ -394,7 +424,15 @@ namespace ComputerUse
         void Check(int version, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
+            if (TaskDeadline != DateTime.MaxValue && DateTime.UtcNow > TaskDeadline)
+                throw new UserError(BlockMessage("任务超过时间上限（" + BudgetText() + "）"));
             if (version != Volatile.Read(ref revision) || gate.IsPaused) throw new OperationCanceledException();
+        }
+
+        string BudgetText()
+        {
+            if (TaskTimeLimit.TotalSeconds < 60) return ((int)Math.Max(1, TaskTimeLimit.TotalSeconds)) + " 秒";
+            return ((int)Math.Round(TaskTimeLimit.TotalMinutes)) + " 分钟";
         }
 
         ScreenFrame hintFrame;
@@ -406,6 +444,7 @@ namespace ComputerUse
         async Task<bool> StepAsync(int step, IList<ScreenFrame> frames, ScreenSampler sampler, int version, CancellationToken token)
         {
             var current = frames[frames.Count - 1];
+            if (workflowSteps != null) return await WorkflowStepAsync(current, sampler, version, token);
             if(independent!=null && ConversationEnabled && LocalScroll.IsCommand(task) && View is WindowSource)
                 return await ScrollOnce(current,sampler,version,token);
             string ocr = "";
@@ -458,13 +497,34 @@ namespace ComputerUse
                 ocr+=history.Hint()+cachedHints;
             }
             if(independent!=null) ocr+="\n屏幕识别文字 "+observedText;
+            UpdateMissionBeforePlanning(current, observedText, cachedHints);
             var audio = microphone == null ? null : microphone.Snapshot();
             string transcript = ConsumeLiveTranscript();
             // A transient tab during a switch is not a verified observation.
             var media = RealtimeMediaWindow.Align(Web==null?frames:new[]{current}, audio, task.EndsWith(transcript, StringComparison.Ordinal) ? transcript : "");
             Plan plan=independent!=null && Web!=null && progress.Rejected==0 && hintFrame!=null ?
                 history.VisibleLink(task,cachedHints) : null;
-            if(plan==null) plan=await realtime.DecideAsync(task,media,ocr,current.ForegroundTitle,previous,token,reason);
+            if (plan==null)
+            {
+                if (zoomImage != null)
+                {
+                    bool fresh = current.Area == zoomArea && current.ForegroundTitle == zoomTitle &&
+                        (DateTime.UtcNow - zoomAtUtc).TotalSeconds < 20;
+                    if (fresh && media.ScreenDataUrls != null)
+                    {
+                        // First image is the close-up, last one stays the latest screen.
+                        media.ScreenDataUrls.Insert(0, zoomImage);
+                        ocr = zoomText + "\n" + ocr;
+                    }
+                    ClearZoom();
+                }
+                string stateContext = PlanningContext(current);
+                plan=await planner.DecideAsync(new PlannerInput {
+                    Goal = task, StateContext = stateContext, Ocr = ocr, Title = current.ForegroundTitle, Previous = previous,
+                    Frames = media != null && media.ScreenDataUrls != null ? media.ScreenDataUrls.Count : 0,
+                    Reason = reason, Media = media, State = mission == null ? null : mission.View(), Tools = toolRegistry
+                }, token);
+            }
             Check(version, token);
             if (View.Area != current.Area)
             {
@@ -480,7 +540,7 @@ namespace ComputerUse
                 if(independent.FileMenu && (plan.Action=="click" || plan.Action=="double_click"))
                 {
                     previous="未点击，文件菜单仍在。"+independent.Hint;
-                    progress.Failed("菜单不能使用坐标点击");
+                    FailProgress("菜单不能使用坐标点击");
                     RecoveryCount++;
                     State(Phase.Watching,"重新核对菜单操作");
                     return false;
@@ -488,7 +548,7 @@ namespace ComputerUse
                 if(progress.Looping(plan,current))
                 {
                     previous="相同画面和动作序列已循环两轮，本次未执行。请换路径，若受限请说明具体障碍并 ask。";
-                    progress.Failed(previous);
+                    FailProgress(previous);
                     RecoveryCount++;
                     hintFrame=null;
                     State(Phase.Watching,"检测到重复操作 · 重新规划");
@@ -503,7 +563,51 @@ namespace ComputerUse
                     return false;
                 }
             }
-            previous = plan.Describe();
+            string toolIssue;
+            if (!CheckTool(plan, out toolIssue))
+            {
+                RecordToolRejected(plan, toolIssue);
+                previous = toolIssue + "。不要重复同一不可用工具；请改用当前可用工具或 ask 说明障碍。";
+                hintFrame = null;
+                RecoveryCount++;
+                if (mission != null && mission.View().Status == MissionStatus.Blocked)
+                    throw new UserError(BlockMessage("多次尝试仍未成功 · " + toolIssue));
+                if (!IsPaused) State(Phase.Watching, "工具不可用 · 重新规划");
+                return false;
+            }
+            if (mission != null) mission.ApplyPlan(plan);
+            if (plan.MemoryNote.Length > 0) RememberPreference(plan.MemoryNote);
+            previous = plan.Describe() + (plan.Think.Length > 0 ? "。想法：" + plan.Think : "");
+            if (mission != null && plan.Action != "done" && plan.Action != "ask")
+                mission.BeginAction(plan, current, DateTime.UtcNow);
+            if (plan.Action == "wait" && CapturePending())
+            {
+                State(Phase.Watching, "等待 " + plan.Ms + " ms · 延时截图进行中");
+                for (int elapsed = 0; elapsed < plan.Ms && !CaptureFinished(); elapsed += 50)
+                {
+                    Check(version, token);
+                    await Task.Delay(Math.Min(50, Math.Max(1, plan.Ms - elapsed)), token);
+                }
+                return false;
+            }
+            if (plan.Action == "delayed_capture")
+            {
+                ArmDelayedCapture(plan, current, sampler, token);
+                return false;
+            }
+            if (plan.Action == "plan")
+            {
+                if (independent == null) throw new InvalidAction();
+                return await RunBatchAsync(plan, current, sampler, version, token);
+            }
+            if (plan.Action == "zoom")
+            {
+                bool ready = await CaptureZoom(plan, current, version, token);
+                State(Phase.Watching, ready ? "局部放大 · 区域 " + plan.ZoomX + "," + plan.ZoomY + " " +
+                    plan.ZoomW + "×" + plan.ZoomH : "放大失败 · 继续按当前画面核对");
+                settleMs = 90;
+                return false;
+            }
             if(plan.Action=="navigate")
             {
                 await Navigate(plan,version,token);
@@ -538,6 +642,21 @@ namespace ComputerUse
             if(blocked) throw new UserError("未能核实任务结果 · "+plan.Note);
             if (plan.Action == "done")
             {
+                if (mission != null)
+                {
+                    mission.BeginAction(plan, current, DateTime.UtcNow);
+                    string completion = mission.CompletionIssue();
+                    if (completion != null)
+                    {
+                        mission.CompleteAction(StepResult.Unverified(completion));
+                        int rejects = mission.RejectCompletion(completion);
+                        previous = completion + "。请先完成未结束的步骤或换方法；不要重复提交。";
+                        hintFrame = null; settleMs = 120; RecoveryCount++;
+                        if (rejects > 3) throw new UserError(BlockMessage("未能核实结果 · " + completion));
+                        if (!IsPaused) State(Phase.Watching, "完成校验未通过 · " + completion);
+                        return false;
+                    }
+                }
                 string titles = current.ForegroundTitle;
                 if (View is IIsolatedSource && current.Surfaces != null && current.Surfaces.Length > 0)
                     titles = String.Join("\n", Array.ConvertAll(current.Surfaces,s=>s.Title));
@@ -550,11 +669,12 @@ namespace ComputerUse
                     visible += "\n" + Ocr.EvidenceText(await ReadText(current,version,token),current.Area.Height);
                     Check(version,token);
                 }
-                if (independent != null && View is IIsolatedSource && !await StillCurrent(current,sampler,version,token))
+                if (independent != null && View is IIsolatedSource && !await StillCurrent(current,sampler,version,token,false))
                 {
                     previous = "核对期间窗口发生变化，请根据新画面核对结果。不要重复已提交的操作。";
                     independent.Reset();
                     if (pointer != null) pointer.Dismiss();
+                    if (mission != null) mission.CompleteAction(StepResult.Unverified("核对期间窗口发生变化"));
                     stalled = 0;
                     if (++changedResults >= 2) await WaitForQuiet(sampler,version,token);
                     return false;
@@ -562,8 +682,10 @@ namespace ComputerUse
                 if(independent!=null)
                 {
                     string issue;
-                    if(!progress.Verify(plan,visible,current.Surfaces,out issue,Web==null?"":TaskBrowser.CheckReport(plan,cachedHints,task)))
+                    string reportIssue = Web == null ? "" : TaskBrowser.CheckReport(plan, cachedHints, task, progress.VerifiedNotes());
+                    if(!VerifyProgress(plan,visible,current.Surfaces,out issue,reportIssue))
                     {
+                        if (mission != null) { mission.CompleteAction(StepResult.Unverified(issue)); mission.RejectCompletion(issue); }
                         if (InteractiveQuestions && progress.Rejected >= 2)
                         {
                             Question = issue + "。应该以哪段文字或哪个窗口的变化为准？";
@@ -577,6 +699,12 @@ namespace ComputerUse
                     if(progress.Evidence.Length>0) VerifiedSignals++;
                 }
                 if(ConversationEnabled) history.Remember(settings,View as WindowSource,current.Surfaces,Web,task,plan.Note,0,cachedHints);
+                lastResult = plan.Note;
+                if (mission != null)
+                {
+                    mission.CompleteAction(StepResult.Succeeded(plan.Note.Length == 0 ? "已完成" : "已完成：" + plan.Note, plan.Evidence, false));
+                    mission.Complete(plan.Note);
+                }
                 Completed = true;
                 State(Phase.Done, plan.Note.Length == 0 ? "已完成" : "已完成 · " + plan.Note);
                 return true;
@@ -584,10 +712,18 @@ namespace ComputerUse
             changedResults = 0;
             if (plan.Action == "ask")
             {
+                QuestionOptions = plan.Options;
                 Question = !String.IsNullOrWhiteSpace(plan.Note) && plan.Note != "请补充目标" ? plan.Note : "你希望我在哪个窗口、对哪个对象做什么？";
+                if (mission != null)
+                {
+                    mission.BeginAction(plan, current, DateTime.UtcNow);
+                    mission.CompleteAction(StepResult.Succeeded("需要用户补充", "", false));
+                    mission.WaitingUser(Question);
+                }
                 if (InteractiveQuestions) return false;
-                if (overlay != null) overlay.ShowMark(null, Question, MarkArea(current,plan));
-                State(Phase.Asking, Question);
+                string shown = FormatQuestion(Question, QuestionOptions);
+                if (overlay != null) overlay.ShowMark(null, shown, MarkArea(current,plan));
+                State(Phase.Asking, shown);
                 return true;
             }
             if (plan.Note.Length > 0) Say("模型：" + plan.Note);
@@ -595,7 +731,7 @@ namespace ComputerUse
             {
                 if (overlay != null) overlay.ShowMark(plan, plan.Note, MarkArea(current,plan));
                 State(Phase.Watching, plan.Describe());
-                previous += "（已展示）" + plan.Note;
+                previous += "（已展示）" + (plan.Note.Length > 0 ? plan.Note : plan.Describe());
                 await Task.Delay(450, token);
                 return false;
             }
@@ -701,6 +837,52 @@ namespace ComputerUse
                 recognizedText = pending.Result.Length == 0 ? "" : "本帧文字中心 [x,y]，可能误读，请与画面核对。\n" + pending.Result;
                 return recognizedText;
             }
+        }
+
+        internal static string FormatQuestion(string question, string[] options)
+        {
+            if (options == null || options.Length == 0) return question ?? "";
+            var text = new StringBuilder(question ?? "");
+            for (int i = 0; i < options.Length; i++) text.Append("\n").Append(i + 1).Append(". ").Append(options[i]);
+            return text.ToString();
+        }
+
+        // Deterministic answer to "做到哪了/刚才那个/为什么停了" while a task
+        // keeps running. Uses only task-local verified state, never a new plan.
+        internal string StatusSummary()
+        {
+            var summary = new StringBuilder();
+            if (String.IsNullOrWhiteSpace(task))
+            {
+                summary.Append(Completed ? "上一个任务已完成。" : "当前没有正在执行的任务。");
+                if (!String.IsNullOrEmpty(lastResult)) summary.Append(" 上次结果：" + Shorten(lastResult, 160));
+                return summary.ToString();
+            }
+            if (IsPaused) summary.Append("任务已暂停。");
+            else if (Asking) summary.Append("正在等你回答问题。");
+            else if (IsRunning) summary.Append("任务正在进行。");
+            else if (Completed) summary.Append("上一个任务已完成。");
+            else summary.Append("当前空闲。");
+            if (Asking && Question.Length > 0) summary.Append(" 问题：" + Shorten(Question, 100));
+            if (progress != null && progress.Goals.Length > 0)
+            {
+                summary.Append(" 阶段 " + progress.Caption + "。");
+                if (progress.Evidence.Length > 0) summary.Append(" 已核对：" + Shorten(progress.Evidence, 60) + "。");
+            }
+            string lastAction = null;
+            if (actions != null) foreach (string action in actions) lastAction = action;
+            if (!String.IsNullOrEmpty(lastAction)) summary.Append(" 最近动作：" + Shorten(lastAction, 90) + "。");
+            if (!IsRunning && !String.IsNullOrEmpty(lastResult)) summary.Append(" 上次结果：" + Shorten(lastResult, 160));
+            else if (IsRunning && !String.IsNullOrEmpty(previous)) summary.Append(" 上一步计划：" + Shorten(previous, 70) + "。");
+            if (mission != null) summary.Append(" " + mission.DeliverySummary() + "。");
+            return summary.ToString();
+        }
+
+        static string Shorten(string value, int max)
+        {
+            if (String.IsNullOrEmpty(value)) return "";
+            string text = value.Replace('\n', ' ').Replace('\r', ' ').Trim();
+            return text.Length <= max ? text : text.Substring(0, max) + "…";
         }
 
         void Say(string text) { var handler = Message; if (handler != null) handler(text); }

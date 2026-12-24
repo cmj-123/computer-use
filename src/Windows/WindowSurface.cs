@@ -34,7 +34,12 @@ namespace ComputerUse
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
         [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr parent, Point point, uint flags);
         [DllImport("user32.dll")] internal static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
+        [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Win32.RECT rect);
+        [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+        [DllImport("user32.dll")] static extern IntPtr GetWindowDC(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr hdcDest, int x, int y, int w, int h, IntPtr hdcSrc, int xSrc, int ySrc, uint rop);
         [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr hwnd);
 
         public static uint Owner(IntPtr hwnd)
@@ -168,6 +173,19 @@ namespace ComputerUse
             return current;
         }
 
+        static bool Blank(Bitmap image)
+        {
+            // Reject an all-black or single-colour fallback surface; a blank
+            // capture must not be reported as a real observation.
+            int step = Math.Max(1, Math.Min(image.Width, image.Height) / 6);
+            var first = image.GetPixel(step, step);
+            int different = 0;
+            for (int y = step; y < image.Height - step && different < 2; y += step)
+                for (int x = step; x < image.Width - step && different < 2; x += step)
+                    if (image.GetPixel(x, y).ToArgb() != first.ToArgb()) different++;
+            return different < 2;
+        }
+
         public Bitmap Capture()
         {
             if (!Matches() || Bounds.Width <= 0 || Bounds.Height <= 0 ||
@@ -175,14 +193,78 @@ namespace ComputerUse
             var bitmap = new Bitmap(Bounds.Width, Bounds.Height, PixelFormat.Format24bppRgb);
             try
             {
+                bool full = false;
                 using (var g = Graphics.FromImage(bitmap))
                 {
+                    g.Clear(Color.FromArgb(225, 230, 237));
                     var dc = g.GetHdc();
-                    try { if (!PrintWindow(Handle,dc,2)) throw new FrameUnavailable(); }
+                    try { full = PrintWindow(Handle, dc, 2); }
                     finally { g.ReleaseHdc(dc); }
                 }
-                if (!Matches()) throw new FrameUnavailable();
-                return bitmap;
+                if (full)
+                {
+                    if (!Matches()) throw new FrameUnavailable();
+                    return bitmap;
+                }
+                // Chromium/DWM can reject PW_RENDERFULLCONTENT for the full
+                // window while serving the client area. Compose it back into
+                // the full-window bitmap so coordinates stay identical.
+                var client = new Win32.RECT();
+                var origin = new Point();
+                int ox = 0, oy = 0;
+                if (GetClientRect(Handle, out client) && ClientToScreen(Handle, ref origin))
+                {
+                    ox = origin.X - Bounds.Left;
+                    oy = origin.Y - Bounds.Top;
+                }
+                if (client.Right > client.Left && client.Bottom > client.Top)
+                {
+                    using (var piece = new Bitmap(client.Right, client.Bottom, PixelFormat.Format24bppRgb))
+                    using (var g = Graphics.FromImage(piece))
+                    {
+                        bool ok;
+                        var dc = g.GetHdc();
+                        try { ok = PrintWindow(Handle, dc, 3); }
+                        finally { g.ReleaseHdc(dc); }
+                        if (ok)
+                        {
+                            using (var target = Graphics.FromImage(bitmap)) target.DrawImage(piece, ox, oy);
+                            if (!Matches()) throw new FrameUnavailable();
+                            return bitmap;
+                        }
+                    }
+                }
+                // Some Chromium/DWM states reject all PrintWindow flags while
+                // still exposing the window's own GDI surface.
+                bool gdi = false;
+                var windowDc = GetWindowDC(Handle);
+                if (windowDc != IntPtr.Zero)
+                {
+                    using (var g = Graphics.FromImage(bitmap))
+                    {
+                        var dc = g.GetHdc();
+                        try { gdi = BitBlt(dc, 0, 0, bitmap.Width, bitmap.Height, windowDc, 0, 0, 0x00CC0020); }
+                        finally { g.ReleaseHdc(dc); }
+                    }
+                    ReleaseDC(Handle, windowDc);
+                }
+                if (gdi && !Blank(bitmap))
+                {
+                    if (!Matches()) throw new FrameUnavailable();
+                    return bitmap;
+                }
+
+                // Last resort: only when the target window is exposed at its
+                // centre, never capture a covering application as its content.
+                var center = new Point(Bounds.Left + Bounds.Width / 2, Bounds.Top + Bounds.Height / 2);
+                if (WindowSurface.GetAncestor(Win32.TargetWindow(center), 2) == Root)
+                {
+                    using (var screen = Win32.Capture(Bounds))
+                    using (var target = Graphics.FromImage(bitmap)) target.DrawImageUnscaled(screen, 0, 0);
+                    if (!Matches()) throw new FrameUnavailable();
+                    return bitmap;
+                }
+                throw new FrameUnavailable();
             }
             catch { bitmap.Dispose(); throw; }
         }
@@ -252,6 +334,22 @@ namespace ComputerUse
 
         public Rectangle Area { get { Rectangle area; Layout(out area); return area; } }
 
+        // Retry a transient PrintWindow/DWM failure before declaring the
+        // pinned window unavailable (common while a browser page first loads).
+        static Bitmap CaptureWindow(WindowSurface surface)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try { return surface.Capture(); }
+                catch (FrameUnavailable)
+                {
+                    if (attempt == 2 || !surface.Matches()) break;
+                    System.Threading.Thread.Sleep(120);
+                }
+            }
+            throw new FrameUnavailable();
+        }
+
         public ScreenObservation Capture()
         {
             return Capture(null);
@@ -276,7 +374,7 @@ namespace ComputerUse
                     foreach (var surface in map)
                     {
                         bool taskPage=TaskRoot!=IntPtr.Zero && TaskRoot==surface.Root;
-                        using (var piece = surface.Capture())
+                        using (var piece = CaptureWindow(surface))
                         {
                             if(VisibleRegion==null && !taskPage) g.DrawImageUnscaled(piece,surface.Image.Location);
                             else
