@@ -12,7 +12,6 @@ namespace ComputerUse
         readonly object gate = new object();
         CancellationTokenSource stop;
         Task worker;
-        long lastSequence;
 
         public event Action<string> Transcript;
         public event Action<string> StatusChanged;
@@ -30,65 +29,78 @@ namespace ComputerUse
             {
                 if (worker != null) return;
                 stop = new CancellationTokenSource();
-                worker = LoopAsync(stop.Token);
+                var token = stop.Token;
+                worker = Task.Run(() => LoopAsync(token));
             }
             Status("监听中");
         }
 
         async Task LoopAsync(CancellationToken token)
         {
-            int consecutiveErrors = 0;
+            // Observe speech even while the network is busy. A new utterance
+            // supersedes an unfinished upload, never an already delivered command.
+            var segments = new SpeechSegments();
+            CancellationTokenSource upload = null;
+            Task<string> request = null;
+            IList<AudioFrame> queued = null;
+            Action supersede = delegate {
+                queued = null;
+                if (upload != null) upload.Cancel();
+            };
+            segments.Started += delegate { supersede(); Status("正在听"); };
+            segments.Dropped += delegate { supersede(); Status("错误：语音过长或不连续，请重新说一次"); };
             try
             {
                 while (!token.IsCancellationRequested)
                 {
-                    IList<AudioFrame> frames = microphone == null ? null : microphone.Snapshot();
-                    if (frames != null && frames.Count >= 4)
+                    var frames = segments.Next(microphone == null ? null : microphone.Snapshot());
+                    if (frames != null) queued = frames;
+                    if (request != null && request.IsCompleted)
                     {
-                        long newest = frames[frames.Count - 1].Sequence;
-                        if (newest - lastSequence >= 8)
+                        string text = "", error = "";
+                        try { text = await request; }
+                        catch (OperationCanceledException) { error = "识别超时，请再说一次"; }
+                        catch (Exception e) { error = e.Message; }
+                        token.ThrowIfCancellationRequested();
+                        if (!upload.IsCancellationRequested)
                         {
-                            lastSequence = newest;
-                            Status("识别中");
-                            string text = "";
-                            Exception failure = null;
-                            try
-                            {
-                                text = await TranscribeWithRetryAsync(frames, token);
-                                consecutiveErrors = 0;
-                            }
-                            catch (OperationCanceledException) { throw; }
-                            catch (Exception error) { failure = error; }
-
-                            if (failure != null)
-                            {
-                                consecutiveErrors++;
-                                Status(consecutiveErrors >= 3 ? "错误：" + failure.Message : "重试中");
-                                int delay = consecutiveErrors >= 3 ? 1000 : 300;
-                                await Task.Delay(delay, token);
-                                continue;
-                            }
-
-                            if (!String.IsNullOrWhiteSpace(text))
-                            {
-                                var handler = Transcript;
-                                if (handler != null) handler(text.Trim());
-                            }
-                            Status("监听中");
+                            var handler = Transcript;
+                            if (handler != null && !String.IsNullOrWhiteSpace(text)) handler(text.Trim());
+                            Status(error.Length > 0 ? "错误：" + error : "监听中");
                         }
+                        upload.Dispose();
+                        upload = null;
+                        request = null;
                     }
-                    await Task.Delay(250, token);
+                    if (request == null && queued != null)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        Status("识别中");
+                        upload = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        request = TranscribeWithRetryAsync(queued, upload.Token);
+                        queued = null;
+                    }
+                    await Task.Delay(40, token);
                 }
             }
-            catch (OperationCanceledException) { Status("已中断"); }
+            catch (OperationCanceledException) { }
             catch (Exception error) { Status("错误：" + error.Message); }
-            finally
+            // C# 5 cannot await in a finally block. Observe the outstanding
+            // request before allowing Dispose to release the transcriber.
+            if (upload != null)
             {
-                lock (gate)
+                upload.Cancel();
+                if (request != null)
                 {
-                    worker = null;
-                    if (stop != null) { stop.Dispose(); stop = null; }
+                    try { await request.ConfigureAwait(false); }
+                    catch (Exception) { /* Discard late replies after stop. */ }
                 }
+                upload.Dispose();
+            }
+            lock (gate)
+            {
+                worker = null;
+                if (stop != null) { stop.Dispose(); stop = null; }
             }
         }
 
@@ -105,8 +117,8 @@ namespace ComputerUse
         {
             CancellationTokenSource source;
             lock (gate) source = stop;
-            if (source != null) source.Cancel();
-            Status("已中断");
+            if (source != null) try { source.Cancel(); } catch (ObjectDisposedException) { }
+            if (source != null) Status("已中断");
         }
 
         public void Dispose()
@@ -114,8 +126,8 @@ namespace ComputerUse
             Stop();
             Task current;
             lock (gate) current = worker;
-            if (current != null && !current.IsCompleted) try { current.Wait(700); } catch { }
-            transcriber.Dispose();
+            if (current != null && !current.IsCompleted) current.ContinueWith(t => transcriber.Dispose(), TaskScheduler.Default);
+            else transcriber.Dispose();
         }
 
         void Status(string text)

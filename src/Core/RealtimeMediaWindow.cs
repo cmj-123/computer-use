@@ -14,6 +14,15 @@ namespace ComputerUse
         public readonly IList<AudioFrame> AudioFrames;
         public readonly string Transcript;
         public readonly DateTime AlignedAtUtc;
+        public bool HasPinnedOffice
+        {
+            get
+            {
+                var frame = ScreenFrames.Count == 0 ? null : ScreenFrames[ScreenFrames.Count-1];
+                return frame != null && frame.Surfaces != null && Array.Exists(frame.Surfaces,
+                    s => s.Isolated && (s.Kind == "EXCEL7" || s.Kind == "_WwG"));
+            }
+        }
 
         internal RealtimeMediaWindow(IList<ScreenFrame> screens, IList<AudioFrame> audio, string transcript, DateTime alignedAtUtc)
         {

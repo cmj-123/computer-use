@@ -1,131 +1,174 @@
 using System;
-using System.Linq;
-using System.Speech.Recognition;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace ComputerUse
 {
-    internal sealed class MainWindow : Window
+    internal sealed partial class MainWindow : Window
     {
-        const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
         [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
         readonly AppSettings settings;
         readonly AnnotationWindow overlay;
         readonly Agent agent;
-        readonly Button micButton;
-        readonly VoiceIsland island;
-        Phase phase;
-        Point dragOrigin;
-        bool pressed;
         readonly VoiceSpeaker speaker;
-        MicrophoneStream microphone;
-        ContinuousAsrStream remoteAsr;
-        string sessionStatus = "空闲";
-        ConfirmWindow confirmationWindow;
-        MenuItem pauseItem;
-        MenuItem voiceItem;
-        SpeechRecognitionEngine recognizer;
-        string lastSpeech;
-        DateTime lastVoiceAt = DateTime.MinValue;
-        string lastSpokenState;
-        bool closing;
-        Point pointerDown;
-        bool pointerDragging;
-
         readonly bool previewMode;
+        internal readonly VoiceIsland island;
+        internal readonly TaskQueue queue = new TaskQueue();
+        internal Phase phase;
+        readonly DispatcherTimer dismiss = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        readonly DispatcherTimer forget = new DispatcherTimer { Interval = TimeSpan.FromMinutes(3) };
+        readonly DispatcherTimer foreground = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        IntPtr lastTarget;
+        uint lastPid;
+        string feedback = "", message = "", sessionStatus = "空闲";
+        ConfirmWindow confirmationWindow;
+        bool closing, pressed, pointerDragging, micPress;
+        Point pointerDown, dragOrigin;
+        ContextMenu menu;
 
-        public MainWindow(bool preview = false)
+        public MainWindow(bool preview = false, bool inspect = false, AppSettings configured = null)
         {
             previewMode = preview;
-            settings = AppSettings.Load();
-            speaker = previewMode ? new VoiceSpeaker(delegate { }) : new VoiceSpeaker { Enabled = settings.SpeechEnabled };
+            settings = preview ? new AppSettings() : configured ?? AppSettings.Load();
+            speaker = preview ? new VoiceSpeaker(delegate { }) : new VoiceSpeaker { Enabled = settings.SpeechEnabled };
             Title = "Computer Use";
             island = new VoiceIsland(CurrentLevel, SystemParameters.ClientAreaAnimation && !SystemParameters.HighContrast);
             Width = island.Root.Width; Height = island.Root.Height;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
-            ShowInTaskbar = previewMode;
+            ShowInTaskbar = preview;
+            ShowActivated = false;
             Topmost = true;
             ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Loaded += PositionWindow;
-            if (!previewMode) Loaded += ExcludeFromCapture;
+            Content = island.Root;
+            PositionWindow();
             Loaded += delegate
             {
-                var backdrop = new GlassBackdrop(this, island.Body);
-                island.SetBackdrop(backdrop.Enabled);
-                if (previewMode) Title = "Computer Use · " + (backdrop.Enabled ? "Acrylic" : "Tint");
+                bool excluded = SetWindowDisplayAffinity(new WindowInteropHelper(this).Handle, 0x11);
+                bool live = excluded && !SystemParameters.HighContrast;
+                Action freeze = preview && inspect ? (Action)delegate { SetWindowDisplayAffinity(new WindowInteropHelper(this).Handle, 0); } : null;
+                if (live) new GlassBackdrop(this, island, freeze);
+                else island.SetGlass(null);
+                if (preview) Title = "Computer Use · " + (live ? "Glass" : "Tint");
             };
             Closed += MainWindow_Closed;
-            Content = island.Root;
-            micButton = island.Mic;
-            micButton.Click += Mic_Click;
-            micButton.PreviewMouseLeftButtonDown += SurfaceDown;
-            micButton.PreviewMouseMove += SurfaceMove;
-            micButton.PreviewMouseLeftButtonUp += SurfaceUp;
-            micButton.LostMouseCapture += delegate { pressed = false; island.Press(false); };
-            micButton.ToolTip = previewMode ? "预览 · 点击切换状态，Esc 退出" : "点击说话，按住拖动，右键打开菜单";
-            if (previewMode)
+            dismiss.Tick += delegate { dismiss.Stop(); if (!queue.Running && phase != Phase.Asking) SetState("", Phase.Idle); };
+            island.Mic.Click += delegate { Primary(); };
+            island.More.Click += delegate { OpenMenu(); };
+            island.Body.MouseRightButtonUp += delegate(object sender, MouseButtonEventArgs e) { e.Handled = true; OpenMenu(); };
+            island.Status.Click += delegate
             {
-                PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+                if (phase == Phase.Confirming && confirmationWindow != null) confirmationWindow.Activate();
+                else if (phase == Phase.Asking) island.Input.Focus();
+                else if (queue.Running) PauseResume();
+                else if ((phase == Phase.Done || phase == Phase.Error) && feedback.Length > 0) ShowFeedback();
+                else if (queue.Count > 0) OpenMenu();
+                else if (Listening) ToggleVoice();
+                else SetState("", Phase.Idle);
+            };
+            island.Body.PreviewMouseLeftButtonDown += SurfaceDown;
+            island.Body.PreviewMouseMove += SurfaceMove;
+            island.Body.PreviewMouseLeftButtonUp += SurfaceUp;
+            island.Body.LostMouseCapture += delegate { pressed = false; island.Press(false); };
+            island.Input.PreviewKeyDown += InputKey;
+            island.Input.GotKeyboardFocus += delegate { if (!preview && !settings.Independent && agent.IsRunning && !agent.Reviewing) agent.TakeOver("正在编辑"); };
+            PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (preview && e.Key == Key.Escape && !island.HasDraft)
                 {
-                    if (e.Key == Key.Escape) Close();
-                    if (e.Key >= Key.D1 && e.Key <= Key.D6) island.SetMode((IslandMode)(e.Key - Key.D1));
-                };
+                    if (queue.Running || Listening) StopAll(); else Close();
+                    e.Handled = true;
+                }
+            };
+            if (preview) return;
+            if(settings.Independent) PackagedApps.Prepare();
+            overlay = new AnnotationWindow();
+            agent = new Agent(settings, overlay) { InteractiveQuestions = true, ConversationEnabled = true };
+            forget.Tick += delegate {
+                forget.Stop();
+                if (!queue.Running) agent.Forget();
+            };
+            agent.QuestionArea = () => System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle).WorkingArea;
+            agent.Message += messageText => SpeakFeedback(messageText);
+            agent.StateChanged += Agent_StateChanged;
+            agent.SessionChanged += status => PostToUi(delegate { sessionStatus = status; Refresh(); });
+            foreground.Tick += delegate { RememberTarget(); };
+            Win32.EscapePressed += EscapePressed;
+            Win32.StartEscapeMonitor();
+            if (!Win32.EscapeMonitorActive)
+                SetState("全局 Esc 不可用 · 请用停止按钮",Phase.Error);
+            ConfigureInputMode();
+        }
+
+        void ConfigureInputMode()
+        {
+            System.Windows.Automation.AutomationProperties.SetHelpText(this,
+                (settings.Independent ? "独立指针" : "前台模式") + (Win32.EscapeMonitorActive ? " · Esc 停止" : " · 按钮停止"));
+            Win32.UserMouseActivity -= UserMouseActivity;
+            Win32.UserKeyActivity -= UserKeyActivity;
+            RememberTarget();
+            foreground.Start();
+            if (settings.Independent)
+            {
+                Win32.StopMouseMonitor();
                 return;
             }
-
-            var menu = new ContextMenu();
-            var text = new MenuItem { Header = "输入文字..." }; text.Click += delegate { OpenPrompt(); };
-            voiceItem = new MenuItem { Header = "开启连续聆听" }; voiceItem.Click += delegate { ToggleVoice(); };
-            var stop = new MenuItem { Header = "停止当前任务" }; stop.Click += delegate { agent.Stop(); };
-            pauseItem = new MenuItem { Header = "暂停 / 继续" }; pauseItem.Click += delegate { agent.TogglePause(); };
-            var settingsItem = new MenuItem { Header = "设置..." }; settingsItem.Click += Settings_Click;
-            var exit = new MenuItem { Header = "退出" }; exit.Click += delegate { Close(); };
-            menu.Items.Add(text); menu.Items.Add(voiceItem); menu.Items.Add(pauseItem); menu.Items.Add(stop); menu.Items.Add(new Separator()); menu.Items.Add(settingsItem); menu.Items.Add(exit);
-            micButton.ContextMenu = menu;
-            menu.Opened += delegate
-            {
-                stop.IsEnabled = pauseItem.IsEnabled = agent.IsRunning;
-                pauseItem.Header = agent.IsPaused ? "继续当前任务" : "暂停当前任务";
-            };
-
-            overlay = new AnnotationWindow();
-            agent = new Agent(settings, overlay);
-            agent.Message += Agent_Message;
-            agent.StateChanged += Agent_StateChanged;
-            agent.SessionChanged += Agent_SessionChanged;
-            Win32.EscapePressed += EscapePressed;
             Win32.UserMouseActivity += UserMouseActivity;
-            Win32.StartEscapeMonitor();
+            Win32.UserKeyActivity += UserKeyActivity;
             Win32.StartMouseMonitor();
         }
 
-        double CurrentLevel()
+        internal void ShowExisting()
         {
-            if (previewMode) return .55 + .36 * Math.Sin(Environment.TickCount * .007);
-            if (microphone == null) return 0;
-            var frames = microphone.Snapshot();
-            if (frames.Count == 0) return 0;
-            var last = frames[frames.Count - 1];
-            return (DateTime.UtcNow - last.CapturedAt).TotalMilliseconds < 350 ? VoiceIsland.Level(last.Pcm16) : 0;
+            if (closing) return;
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            if (!IsVisible) Show();
+            if (!queue.Running && !Listening && phase == Phase.Idle && !island.HasDraft)
+            {
+                PositionWindow();
+                SetState(settings.Independent ? "独立指针 · 可以开始" : "可以开始",Phase.Idle);
+            }
+        }
+
+        void RememberTarget()
+        {
+            IntPtr hwnd = Win32.GetForegroundWindow();
+            if (hwnd != IntPtr.Zero && !Win32.OwnWindow(hwnd))
+            {
+                lastTarget = hwnd;
+                lastPid = WindowSurface.Owner(hwnd);
+            }
+        }
+
+        void RestoreTarget()
+        {
+            if (previewMode || settings.Independent) return;
+            RememberTarget();
+            if (lastTarget != IntPtr.Zero && Win32.OwnWindow(Win32.GetForegroundWindow())) Win32.SetForegroundWindow(lastTarget);
+        }
+
+        void PostToUi(Action action)
+        {
+            Dispatcher.BeginInvoke((Action)delegate { if (!closing) action(); });
         }
 
         void SurfaceDown(object sender, MouseButtonEventArgs e)
         {
-            e.Handled = true;
+            if (island.More.IsMouseOver || (island.Input.IsMouseOver && (island.Input.IsKeyboardFocused || island.HasDraft))) return;
+            micPress = island.Mic.IsMouseOver;
             pointerDown = PointToScreen(e.GetPosition(this));
-            dragOrigin = new Point(Left, Top);
+            dragOrigin = PointToScreen(new Point());
             pointerDragging = false;
-            pressed = micButton.CaptureMouse();
-            island.Press(pressed);
+            pressed = island.Body.CaptureMouse();
+            if (pressed && micPress) island.Press(true);
+            e.Handled = pressed;
         }
 
         internal static bool DragThreshold(Vector delta)
@@ -141,337 +184,365 @@ namespace ComputerUse
             Vector delta = PresentationSource.FromVisual(this).CompositionTarget.TransformFromDevice.Transform(pixels);
             if (!pointerDragging && !DragThreshold(delta)) return;
             pointerDragging = true;
-            Left = dragOrigin.X + delta.X;
-            Top = dragOrigin.Y + delta.Y;
+            MovePixels(dragOrigin.X + pixels.X, dragOrigin.Y + pixels.Y);
             e.Handled = true;
+        }
+
+
+        static bool Inside(FrameworkElement target, MouseEventArgs args)
+        {
+            return new Rect(target.RenderSize).Contains(args.GetPosition(target));
         }
 
         void SurfaceUp(object sender, MouseButtonEventArgs e)
         {
             if (!pressed) return;
             e.Handled = true;
-            bool click = !pointerDragging && VisualTreeHelper.HitTest(micButton, e.GetPosition(micButton)) != null;
             pressed = false;
-            micButton.ReleaseMouseCapture();
-            if (click) Mic_Click(sender, e);
-            else
+            island.Body.ReleaseMouseCapture();
+            if (!pointerDragging)
             {
-                var screen = System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle);
-                var area = screen.WorkingArea;
-                var matrix = PresentationSource.FromVisual(this).CompositionTarget.TransformFromDevice;
-                var start = matrix.Transform(new Point(area.Left, area.Top));
-                var end = matrix.Transform(new Point(area.Right, area.Bottom));
-                Left = Math.Max(start.X, Math.Min(end.X - Width, Left));
-                Top = Math.Max(start.Y, Math.Min(end.Y - Height, Top));
+                if (!micPress && Inside(island.Input, e)) island.Input.Focus();
+                else if (micPress && Inside(island.Mic, e)) Primary();
+                return;
             }
+            var screen = System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle);
+            var area = screen.WorkingArea;
+            var origin = PointToScreen(new Point());
+            var size = PointToScreen(new Point(ActualWidth, ActualHeight)) - origin;
+            var destination = Clamp(area, origin, size);
+            MovePixels(destination.X, destination.Y);
         }
 
-        void PositionWindow(object sender, RoutedEventArgs e)
+        internal static Point Clamp(System.Drawing.Rectangle area, Point origin, Vector size)
+        {
+            return new Point(Math.Max(area.Left, Math.Min(area.Right - size.X, origin.X)),
+                Math.Max(area.Top, Math.Min(area.Bottom - size.Y, origin.Y)));
+        }
+
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+        void MovePixels(double x, double y)
+        {
+            SetWindowPos(new WindowInteropHelper(this).Handle, IntPtr.Zero, (int)Math.Round(x), (int)Math.Round(y), 0, 0, 0x15);
+        }
+
+        void PositionWindow()
         {
             Rect area = SystemParameters.WorkArea;
             Left = Math.Round(area.Left + (area.Width - Width) / 2);
-            Top = area.Top + 12;
+            Top = area.Top + 5;
         }
 
-        void ExcludeFromCapture(object sender, RoutedEventArgs e)
+        void InputKey(object sender, KeyEventArgs e)
         {
-            try { SetWindowDisplayAffinity(new WindowInteropHelper(this).Handle, WDA_EXCLUDEFROMCAPTURE); }
-            catch { }
+            if (e.Key == Key.Escape && !previewMode && !Win32.EscapeMonitorActive && (queue.Running || Listening))
+            { StopAll(); e.Handled = true; return; }
+            if (e.Key == Key.Escape && island.HasDraft && !queue.Running) { island.Input.Clear(); e.Handled = true; }
+            if (e.Key != Key.Enter || !island.HasDraft) return;
+            e.Handled = true;
+            SendDraft((Keyboard.Modifiers & ModifierKeys.Control) != 0);
         }
 
-        void Mic_Click(object sender, RoutedEventArgs e)
+        void Primary()
         {
-            if (previewMode)
-            {
-                island.SetMode((IslandMode)(((int)island.Mode + 1) % 6));
-                return;
-            }
-            if (agent.IsRunning)
-            {
-                agent.Stop();
-                if (recognizer != null || remoteAsr != null) StopVoice(true);
-                return;
-            }
-            if (recognizer != null || remoteAsr != null)
-            {
-                StopVoice(true);
-                return;
-            }
-            StartVoice();
+            if (queue.Running && phase != Phase.Asking) StopAll();
+            else if (island.HasDraft) SendDraft(false);
+            else ToggleVoice();
         }
 
-        void StartVoice()
+        internal void SendDraft(bool replace)
         {
-            try
+            string text = island.Input.Text;
+            if (String.IsNullOrWhiteSpace(text)) return;
+            if (!replace && phase == Phase.Asking && queue.Running)
             {
-                if (settings.DeepSeekAsrEnabled)
+                if (Reply(text)) island.Input.Clear();
+                return;
+            }
+            if (replace && !previewMode) agent.Forget();
+            if (!replace && TryAmend(text)) { island.Input.Clear(); return; }
+            island.Input.Clear();
+            Submit(text, replace);
+        }
+
+        bool TryAmend(string text)
+        {
+            if (!queue.Running || !settings.Independent || phase==Phase.Asking || !text.TrimStart().StartsWith("补充")) return false;
+            string detail=text.TrimStart().Substring(2).TrimStart('，',' ','：',',',':');
+            if (String.IsNullOrWhiteSpace(detail.TrimEnd('。','！','.', '!','？','?'))) return false;
+            if (queue.Active.Length+6+detail.Trim().Length>4000)
+            {
+                SetState("补充后超过 4000 字，请精简",phase);
+                return true;
+            }
+            if (!previewMode && starting==null && !agent.Amend(detail)) return false;
+            queue.Supplement(detail);
+            speaker.Stop();
+            SetState("已收到补充",phase==Phase.Paused ? Phase.Paused : Phase.Thinking);
+            return true;
+        }
+
+        internal bool Reply(string text)
+        {
+            if (phase != Phase.Asking || !queue.Running || String.IsNullOrWhiteSpace(text)) return false;
+            if (queue.Active.Length + 6 + text.Trim().Length > 4000)
+            {
+                SetState("任务和回答合计不能超过 4000 字，请精简或 Ctrl+Enter 换任务", Phase.Asking);
+                return false;
+            }
+            if (!previewMode && !agent.Asking) return false;
+            speaker.Stop();
+            RestoreTarget();
+            queue.Supplement(text);
+            SetState("已收到回答，重新读取画面", Phase.Thinking);
+            if (!previewMode) agent.Answer(text);
+            return true;
+        }
+
+        void Submit(string text, bool replace)
+        {
+            WindowSurface origin=null;
+            if (!previewMode && settings.Independent && selected.Count==0 && settings.Display.Length==0)
+            {
+                RememberTarget();
+                if(lastPid!=0 && WindowSurface.Owner(lastTarget)==lastPid)
+                    origin=new WindowSurface(lastTarget);
+            }
+            if (queue.Submit(text, replace,origin)) RunQueue();
+            else if (replace && queue.Running)
+            {
+                if (previewMode) FinishPreview(false);
+                else { if(starting!=null) starting.Cancel(); CloseReview(); agent.Stop(); }
+            }
+            else Refresh();
+        }
+
+        System.Threading.CancellationTokenSource starting;
+        async System.Threading.Tasks.Task<string> PrepareWindows(string request,System.Threading.CancellationToken token)
+        {
+            SetState("正在定位应用",Phase.Seeing);
+            var browser=await OpenIntent.LookupBrowser(agent.LaunchModel,request,token);
+            token.ThrowIfCancellationRequested();
+            if(browser!=null && request==queue.Active)
+            {
+                agent.Web=agent.Browsers.Create(browser,request);
+                return null;
+            }
+            var launch=await AppLaunch.EnsureAsync(queue.Active,token,label=>SetState(label,Phase.Acting),null,agent.LaunchModel);
+            token.ThrowIfCancellationRequested();
+            if(launch.Completed!=null && request==queue.Active) return launch.Completed;
+            var targets=AppRouter.Resolve(queue.Active,queue.Origin,launch.Windows);
+            foreach(var w in targets)
+                if(WindowSurface.IsIconic(w.Root))
                 {
-                    StartRemoteAsr();
-                    return;
+                    SetState("恢复任务窗口",Phase.Acting);
+                    AppLaunch.RestoreBound(w);
                 }
-                var info = SpeechRecognitionEngine.InstalledRecognizers()
-                    .FirstOrDefault(x => x.Culture.Name.Equals(settings.Locale, StringComparison.OrdinalIgnoreCase))
-                    ?? SpeechRecognitionEngine.InstalledRecognizers().FirstOrDefault();
-                if (info == null) throw new InvalidOperationException("未找到 Windows 语音识别器。");
-                lastSpeech = "";
-                recognizer = new SpeechRecognitionEngine(info);
-                recognizer.LoadGrammar(new DictationGrammar());
-                recognizer.SpeechRecognized += Voice_Recognized;
-                recognizer.RecognizeCompleted += Voice_Completed;
-                recognizer.SetInputToDefaultAudioDevice();
-                microphone = new MicrophoneStream();
-                microphone.Start();
-                agent.AttachMicrophone(microphone);
-                recognizer.RecognizeAsync(RecognizeMode.Multiple);
-                if (voiceItem != null) voiceItem.Header = "关闭连续聆听";
-                SetState("连续聆听中", agent.IsRunning ? phase : Phase.Idle);
-            }
-            catch (Exception error)
+            agent.View=targets.Length==0 ? (IScreenSource)new DesktopSource(settings) : new WindowSource(settings,targets){DiscoveryTask=queue.Active};
+            agent.AutoTools=true;
+            return null;
+        }
+
+        async void RunQueue()
+        {
+            while (!closing && queue.Running)
             {
-                StopVoice(true);
-                SetState(error.Message, Phase.Error);
-            }
-        }
-
-        void StartRemoteAsr()
-        {
-            microphone = new MicrophoneStream();
-            if (!microphone.Start()) throw new InvalidOperationException("无法打开麦克风设备。");
-            agent.AttachMicrophone(microphone);
-            remoteAsr = new ContinuousAsrStream(new DeepSeekAsrClient(settings), microphone);
-            remoteAsr.Transcript += RemoteAsr_Transcript;
-            remoteAsr.StatusChanged += RemoteAsr_StatusChanged;
-            remoteAsr.Start();
-            if (voiceItem != null) voiceItem.Header = "关闭连续聆听";
-            SetState("DeepSeek ASR 连续聆听中", agent.IsRunning ? phase : Phase.Idle);
-        }
-
-        void RemoteAsr_Transcript(string text)
-        {
-            string command = text == null ? "" : text.Trim();
-            if (command.Length == 0) return;
-            PostToUi(delegate
-            {
-                if (closing) return;
-                agent.SetLiveTranscript(command);
-                micButton.ToolTip = "听到：" + command + "\n正在处理，可继续说下一条";
-                HandleVoiceCommand(command);
-            });
-        }
-
-        void RemoteAsr_StatusChanged(string status)
-        {
-            PostToUi(delegate
-            {
-                if (closing) return;
-                sessionStatus = "ASR " + status;
-                micButton.ToolTip = "会话：" + sessionStatus + "\n左键：语音 / 停止";
-            });
-        }
-
-        void Voice_Recognized(object sender, SpeechRecognizedEventArgs e)
-        {
-            if (e.Result != null && (e.Result.Confidence <= 0 || e.Result.Confidence >= 0.30) && !String.IsNullOrWhiteSpace(e.Result.Text))
-            {
-                string text = e.Result.Text.Trim();
-                DateTime now = DateTime.UtcNow;
-                if (String.Equals(text, lastSpeech, StringComparison.OrdinalIgnoreCase) && (now - lastVoiceAt).TotalMilliseconds < 1200) return;
-                lastSpeech = text;
-                lastVoiceAt = now;
-                agent.SetLiveTranscript(text);
-                Dispatcher.BeginInvoke((Action)delegate
-                {
-                    micButton.ToolTip = "听到：" + text + "\n正在处理，可继续说下一条";
-                    HandleVoiceCommand(text);
-                });
-            }
-        }
-
-        void PostToUi(Action action)
-        {
-            Dispatcher.BeginInvoke(action);
-        }
-
-        void Voice_Completed(object sender, RecognizeCompletedEventArgs e)
-        {
-            if (!closing && e.Error != null)
-            {
-                StopVoice(true);
-                SetState("语音识别已停止：" + e.Error.Message, Phase.Error);
-            }
-            else if (!closing && recognizer == null) SetState("就绪", agent.IsRunning ? phase : Phase.Idle);
-        }
-
-        void StopVoice(bool cancelled)
-        {
-            var current = recognizer;
-            recognizer = null;
-            if (current != null)
-            {
+                RestoreTarget();
+                SetState("执行中", Phase.Thinking);
+                if (previewMode) return;
+                agent.AutoTools=false;
+                forget.Stop();
                 try
                 {
-                    if (cancelled) current.RecognizeAsyncCancel();
-                    else current.RecognizeAsyncStop();
-                    current.Dispose();
+                    if (agent.TryContinue(queue.Active))
+                        SetState("接着上次的结果 · 核对窗口",Phase.Seeing);
+                    else if (settings.Independent && selected.Count==0 && settings.Display.Length==0 &&
+                        (agent.View is DesktopSource || agent.View is WindowSource))
+                    {
+                        string completed;
+                        using(var startup=new System.Threading.CancellationTokenSource())
+                        {
+                            starting=startup;
+                            try { completed=await PrepareWindows(queue.Active,startup.Token); }
+                            finally { starting=null; }
+                        }
+                        if(completed!=null)
+                        {
+                            Agent_StateChanged(Phase.Done,completed);
+                            if(!queue.Finish(true,"")) break;
+                            continue;
+                        }
+                    }
+                    else if(settings.Independent && AppLaunch.Single(queue.Active)!=null)
+                        throw new UserError("已限制操作范围，请在操作窗口中切回自动识别");
+                    await agent.StartAsync(queue.Active);
                 }
-                catch { }
-            }
-            if (remoteAsr != null) { remoteAsr.Dispose(); remoteAsr = null; }
-            if (microphone != null) { microphone.Dispose(); microphone = null; agent.AttachMicrophone(null); }
-            if (voiceItem != null) voiceItem.Header = "开启连续聆听";
-            if (!closing) SetState("就绪", agent.IsRunning ? phase : Phase.Idle);
-        }
-
-        void ToggleVoice()
-        {
-            if (recognizer != null || remoteAsr != null) StopVoice(true); else StartVoice();
-        }
-
-        void OpenPrompt()
-        {
-            if (agent.IsRunning) agent.Stop();
-            var prompt = new PromptWindow(StartTask) { Owner = this };
-            prompt.Show();
-        }
-
-        void HandleVoiceCommand(string text)
-        {
-            string normalized = text.Trim().ToLowerInvariant();
-            if (normalized == "暂停" || normalized == "暂停任务" || normalized == "先暂停" || normalized.StartsWith("暂停一下", StringComparison.Ordinal))
-            {
-                if (agent.IsRunning && !agent.IsPaused) agent.TogglePause();
-                return;
-            }
-            if (normalized == "继续" || normalized == "继续任务" || normalized == "恢复" || normalized.StartsWith("继续一下", StringComparison.Ordinal))
-            {
-                if (agent.IsRunning && agent.IsPaused) agent.TogglePause();
-                return;
-            }
-            if (normalized == "停止" || normalized == "停止任务" || normalized == "取消" || normalized == "取消任务" || normalized.StartsWith("停止一下", StringComparison.Ordinal))
-            {
-                agent.Stop();
-                return;
-            }
-            StartTask(text);
-        }
-
-        async void StartTask(string text)
-        {
-            if (String.IsNullOrWhiteSpace(text)) return;
-            try
-            {
-                if (agent.IsRunning)
+                catch (OperationCanceledException) { if(queue.Running && queue.Finish(false,"")) continue; break; }
+                catch (MissingApp error)
                 {
-                    agent.Stop();
-                    for (int i = 0; i < 20 && agent.IsRunning; i++) await Task.Delay(50);
-                    if (agent.IsRunning) { SetState("正在停止上一条任务", Phase.Paused); return; }
+                    if (queue.Finish(false,"")) continue;
+                    queue.AskAppName();
+                    Agent_StateChanged(Phase.Asking,error.Message);
+                    break;
                 }
-                SetState("执行中", Phase.Thinking);
-                await agent.StartAsync(text.Trim());
-            }
-            catch (Exception error)
-            {
-                SetState(error.Message, Phase.Error);
-            }
-        }
-
-        void Agent_Message(string message)
-        {
-            Dispatcher.BeginInvoke((Action)delegate
-            {
-                if (message.StartsWith("已完成", StringComparison.Ordinal) ||
-                    message.StartsWith("需要补充", StringComparison.Ordinal) ||
-                    message.StartsWith("检测到鼠标接管", StringComparison.Ordinal) ||
-                    message.StartsWith("已停止", StringComparison.Ordinal) ||
-                    message.StartsWith("错误", StringComparison.Ordinal) ||
-                    message.StartsWith("模型：", StringComparison.Ordinal)) speaker.Speak(message);
-                micButton.ToolTip = message + "\n会话：" + sessionStatus;
-            });
-        }
-
-        void Agent_StateChanged(Phase phase, string text)
-        {
-            Dispatcher.BeginInvoke((Action)delegate
-            {
-                if (closing) return;
-                this.phase = phase;
-                SetState(text, phase);
-                if (pauseItem != null) pauseItem.Header = agent.IsPaused ? "继续当前任务" : "暂停当前任务";
-                if (voiceItem != null) voiceItem.Header = recognizer == null && remoteAsr == null ? "开启连续聆听" : "关闭连续聆听";
-                if ((phase == Phase.Paused || phase == Phase.Confirming || phase == Phase.Asking) && text != lastSpokenState)
+                catch (WindowChoice error)
                 {
-                    lastSpokenState = text;
-                    speaker.Speak(text);
+                    if (queue.Finish(false, error.Message, true)) continue;
+                    Agent_StateChanged(Phase.Asking, error.Message);
+                    break;
                 }
-                if (phase == Phase.Confirming) ShowConfirmation(text);
-            });
+                catch (Exception error) { if(queue.Finish(false, "")) continue; Agent_StateChanged(Phase.Error,error.Message); break; }
+                if (closing || !queue.Finish(agent.Completed, agent.Question)) break;
+            }
+            if (!closing && agent!=null && agent.HasContext) forget.Start();
+            if (!closing) Refresh();
         }
 
-        void ShowConfirmation(string description)
+        internal void FinishPreview(bool success)
         {
-            if (closing || confirmationWindow != null) return;
-            confirmationWindow = new ConfirmWindow(description, delegate(bool yes)
-            {
-                confirmationWindow = null;
-                agent.Confirm(yes);
-                if (!yes) SetState("已拒绝，任务已暂停", Phase.Paused);
-            });
-            confirmationWindow.Owner = this;
-            confirmationWindow.Show();
+            if (!previewMode || !queue.Running) return;
+            if (queue.Finish(success, "")) RunQueue();
+            else SetState(success ? "已完成" : "已停止", success ? Phase.Done : Phase.Idle);
         }
 
-        void Agent_SessionChanged(string status)
+        void StopAll()
         {
-            PostToUi(delegate
+            queue.Stop();
+            if(starting!=null) starting.Cancel();
+            if (previewMode) FinishPreview(false);
+            else { agent.Stop(); CloseReview(); }
+            StopVoice();
+            speaker.Stop();
+            SetState("已停止", Phase.Idle);
+        }
+
+        void PauseResume()
+        {
+            if (!queue.Running || phase == Phase.Asking) return;
+            if (phase == Phase.Paused) RestoreTarget();
+            if (previewMode)
             {
-                if (closing) return;
-                sessionStatus = status ?? "空闲";
-                micButton.ToolTip = "会话：" + sessionStatus + "\n左键：语音 / 停止\n右键：文字、设置、退出";
-            });
+                if (phase == Phase.Paused) SetState("执行中", Phase.Thinking);
+                else SetState("已暂停", Phase.Paused);
+            }
+            else agent.TogglePause();
+        }
+
+        void SpeakFeedback(string text)
+        {
+            // Prevent synthesized feedback from becoming another remote instruction.
+            if (!Listening) speaker.Speak(text);
+        }
+
+        internal void Agent_StateChanged(Phase state, string text)
+        {
+            if (closing) return;
+            if (state == Phase.Asking) queue.QuestionStarted();
+            if (state != Phase.Confirming) CloseReview();
+            SetState(state == Phase.Confirming ? "等待审阅" : text, state);
+            if (state == Phase.Paused || state == Phase.Asking || state == Phase.Done || state == Phase.Error) SpeakFeedback(text);
+            if (state == Phase.Confirming)
+            {
+                SpeakFeedback("请审阅本次操作");
+                var target = agent.ReviewTarget;
+                ConfirmWindow dialog = null;
+                dialog = new ConfirmWindow(text, delegate(bool yes)
+                {
+                    if (confirmationWindow != dialog || closing) return;
+                    confirmationWindow = null;
+                    if (yes && target != IntPtr.Zero && Win32.OwnWindow(Win32.GetForegroundWindow())) Win32.SetForegroundWindow(target);
+                    agent.Confirm(yes);
+                });
+                confirmationWindow = dialog;
+                dialog.Owner = this;
+                dialog.Show();
+            }
+        }
+
+        void CloseReview()
+        {
+            var dialog = confirmationWindow;
+            confirmationWindow = null;
+            if (dialog != null) dialog.Close();
         }
 
         void SetState(string text, Phase state)
         {
-            bool listening = recognizer != null || remoteAsr != null;
-            island.SetMode(VoiceIsland.Resolve(state, listening));
-            micButton.ToolTip = text + "\n会话：" + sessionStatus + "\n按住拖动 · 右键打开菜单";
+            phase = state;
+            message = text;
+            if (state == Phase.Asking || state == Phase.Done || state == Phase.Error) feedback = text;
+            dismiss.Stop();
+            if (state == Phase.Done || (state == Phase.Idle && !Listening && text.Length > 0)) dismiss.Start();
+            Refresh();
         }
 
-        void Settings_Click(object sender, RoutedEventArgs e)
+        void ShowFeedback()
         {
-            var dialog = new SettingsWindow(settings) { Owner = this };
-            dialog.ShowDialog();
-            micButton.ToolTip = "设置已保存。点击说话，右键打开更多选项。";
+            if (queue.Running || feedback.Length == 0) return;
+            new PromptWindow(null, feedback) { Owner = this }.Show();
+        }
+
+        long busyGeneration=-1;
+        int busyNotice;
+        async void ShowBusyHint()
+        {
+            busyGeneration=queue.Generation;
+            int id=++busyNotice;
+            Refresh();
+            await System.Threading.Tasks.Task.Delay(3500);
+            if(closing || id!=busyNotice) return;
+            busyGeneration=-1;
+            Refresh();
+        }
+
+        void Refresh()
+        {
+            string label = message;
+            if (queue.Running && Listening) label = "聆听中 · " + label;
+            if (phase == Phase.Paused) label = label.Replace(" · 已暂停", "") + " · 点击继续";
+            if (phase == Phase.Thinking && sessionStatus == "重连中") label = "重新连接中";
+            if (phase == Phase.Thinking && sessionStatus == "重新分析中") label = "响应不完整 · 重新分析中";
+            if(queue.Running && phase!=Phase.Confirming && phase!=Phase.Paused && phase!=Phase.Asking)
+            {
+                if(queue.Generation==busyGeneration) label="任务中 · 请说“改成”或“排队”";
+                else if(queue.Count>0 && agent!=null && agent.WaitingForChange) label="前一任务等待中 · 说“继续”";
+            }
+            island.Present(phase, Listening, label, queue.Count);
+            island.Status.ToolTip = Tip(message + (queue.Running ? "\n" + queue.Active : "") + "\n会话 · " + sessionStatus);
+            island.More.ToolTip = Tip("更多选项 · " + sessionStatus + (settings.Independent ?
+                "\n独立指针 · " + (selected.Count == 0 ? ScopeLabel : "限 " + selected.Count + " 个窗口") + "\nEsc 停止 · 点击状态暂停或继续" : ""));
         }
 
         void EscapePressed()
         {
-            Dispatcher.BeginInvoke((Action)delegate
-            {
-                if (agent.IsRunning) agent.Stop();
-                else if (recognizer != null || remoteAsr != null) StopVoice(true);
-            });
+            if (queue.Running || Listening || queue.FollowUp != null || overlay.IsVisible || agent.HasContext)
+                Dispatcher.BeginInvoke(DispatcherPriority.Send,(Action)delegate { if (!closing) StopAll(); });
         }
-
-        void UserMouseActivity()
+        void UserMouseActivity(bool click)
         {
-            Dispatcher.BeginInvoke((Action)delegate
-            {
-                if (agent.IsRunning) agent.NotifyUserMouseActivity();
-            });
+            if (!settings.Independent && agent.IsRunning && (click || !agent.Reviewing) && !agent.IsPaused) agent.NotifyUserMouseActivity();
+        }
+        void UserKeyActivity()
+        {
+            if (!settings.Independent && agent.IsRunning && !agent.IsPaused) agent.TakeOver("键盘接管");
         }
 
         void MainWindow_Closed(object sender, EventArgs e)
         {
             closing = true;
-            if (previewMode) { speaker.Dispose(); return; }
-            Win32.EscapePressed -= EscapePressed;
-            StopVoice(true);
-            agent.Dispose();
-            if (confirmationWindow != null) confirmationWindow.Close();
-            Win32.StopEscapeMonitor();
-            Win32.UserMouseActivity -= UserMouseActivity;
-            if (overlay != null) overlay.Close();
+            if(starting!=null) starting.Cancel();
+            dismiss.Stop(); foreground.Stop(); forget.Stop();
+            if (!previewMode)
+            {
+                Win32.EscapePressed -= EscapePressed;
+                Win32.UserMouseActivity -= UserMouseActivity;
+                Win32.UserKeyActivity -= UserKeyActivity;
+                Win32.StopEscapeMonitor();
+                StopVoice();
+                CloseReview();
+                agent.Dispose();
+                overlay.Close();
+            }
             speaker.Dispose();
         }
     }

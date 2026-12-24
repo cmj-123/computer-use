@@ -1,86 +1,128 @@
 using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Interop;
+using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Point = System.Windows.Point;
+using Rectangle = System.Drawing.Rectangle;
 
 namespace ComputerUse
 {
-    // Clip the compositor as well as WPF. Otherwise the transparent margins
-    // around a layered window can leave a rectangular patch of acrylic.
+    // Keep the only native window per-pixel transparent. A second acrylic HWND
+    // can lag a drag or show a rectangular fringe on fractional scale factors.
     internal sealed class GlassBackdrop
     {
-        const int AccentPolicyAttribute = 19, Acrylic = 4, Blur = 3;
-        [StructLayout(LayoutKind.Sequential)]
-        struct Accent { public int State, Flags, Color, Animation; }
-        [StructLayout(LayoutKind.Sequential)]
-        struct Attribute { public int Id; public IntPtr Data; public UIntPtr Size; }
+        const int Columns = 64, Rows = 10;
+        readonly DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Background);
+        readonly VoiceIsland ui;
+        readonly Window owner;
+        readonly Action freeze;
+        bool sampling, closed;
+        byte[] previous;
+        int failures;
+        DateTime moved;
 
-        [DllImport("user32.dll")] static extern bool SetWindowCompositionAttribute(IntPtr window, ref Attribute attribute);
-        [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr window, IntPtr region, bool redraw);
-        [DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int x, int y, int right, int bottom, int width, int height);
-        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr region);
-
-        readonly IntPtr handle;
-        readonly FrameworkElement surface;
-        readonly Window window;
-        Rect last;
-        public bool Enabled { get; private set; }
-
-        public GlassBackdrop(Window owner, FrameworkElement element)
+        public GlassBackdrop(Window window, VoiceIsland island, Action frozenPreview = null)
         {
-            window = owner;
-            handle = new WindowInteropHelper(owner).Handle;
-            surface = element;
-            if (SystemParameters.HighContrast || !UpdateRegion()) return;
-            try { Enabled = Apply(Acrylic, 0x34191512) || Apply(Blur, 0); }
-            catch (EntryPointNotFoundException) { Enabled = false; }
-            if (!Enabled) { SetWindowRgn(handle, IntPtr.Zero, true); return; }
-            surface.LayoutUpdated += LayoutChanged;
-            window.Closed += delegate { surface.LayoutUpdated -= LayoutChanged; };
+            freeze = frozenPreview;
+            owner = window;
+            ui = island;
+            timer.Tick += delegate { Sample(); };
+            owner.LocationChanged += delegate {
+                moved = DateTime.UtcNow;
+                if (timer.Interval.TotalMilliseconds > 45) timer.Interval = TimeSpan.FromMilliseconds(42);
+            };
+            owner.Closed += delegate { closed = true; timer.Stop(); };
+            timer.Interval = TimeSpan.FromMilliseconds(150);
+            timer.Start();
+            Sample();
         }
 
-        void LayoutChanged(object sender, EventArgs args)
+        async void Sample()
         {
-            if (Enabled && !UpdateRegion())
-            {
-                Enabled = false;
-                Apply(0, 0);
-                SetWindowRgn(handle, IntPtr.Zero, true);
-            }
-        }
-
-        bool UpdateRegion()
-        {
-            var source = PresentationSource.FromVisual(window);
-            if (source == null || source.CompositionTarget == null || surface.ActualHeight <= 0) return false;
-            var transform = source.CompositionTarget.TransformToDevice;
-            Point origin = transform.Transform(surface.TranslatePoint(new Point(), window));
-            Point end = transform.Transform(surface.TranslatePoint(new Point(surface.ActualWidth, surface.ActualHeight), window));
-            var bounds = new Rect(new Point(Math.Round(origin.X), Math.Round(origin.Y)),
-                                  new Point(Math.Round(end.X), Math.Round(end.Y)));
-            if (bounds == last) return true;
-            int diameter = (int)bounds.Height;
-            IntPtr region = CreateRoundRectRgn((int)bounds.Left, (int)bounds.Top,
-                (int)bounds.Right + 1, (int)bounds.Bottom + 1, diameter, diameter);
-            if (region == IntPtr.Zero) return false;
-            if (SetWindowRgn(handle, region, true) == 0) { DeleteObject(region); return false; }
-            last = bounds; // Windows owns the region on success.
-            return true;
-        }
-
-        bool Apply(int state, int color)
-        {
-            var policy = new Accent { State = state, Color = color };
-            int size = Marshal.SizeOf(typeof(Accent));
-            IntPtr memory = Marshal.AllocHGlobal(size);
+            if (closed || sampling || !owner.IsVisible || owner.WindowState == WindowState.Minimized) return;
+            sampling = true;
             try
             {
-                Marshal.StructureToPtr(policy, memory, false);
-                var data = new Attribute { Id = AccentPolicyAttribute, Data = memory, Size = new UIntPtr((uint)size) };
-                return SetWindowCompositionAttribute(handle, ref data);
+                var bar = ui.Body;
+                var p = bar.PointToScreen(new Point());
+                var q = bar.PointToScreen(new Point(bar.ActualWidth, bar.ActualHeight));
+                var area = new Rectangle((int)p.X, (int)p.Y, (int)(q.X - p.X), (int)(q.Y - p.Y));
+                byte[] pixels = await Task.Run(delegate {
+                    using (var capture = Win32.Capture(area)) return Frost(capture);
+                });
+                if (closed) return;
+                failures = 0;
+                bool changed = previous == null;
+                for (int i = 0; !changed && i < pixels.Length; i++)
+                    changed = Math.Abs(previous[i] - pixels[i]) > 2;
+                if (changed)
+                {
+                    previous = pixels;
+                    ui.SetGlass(Texture(pixels));
+                }
+                if (freeze != null) { timer.Stop(); freeze(); return; }
+                int delay = (DateTime.UtcNow - moved).TotalMilliseconds < 200 ? 42 : changed ? 115 : 275;
+                timer.Interval = TimeSpan.FromMilliseconds(delay);
             }
-            finally { Marshal.FreeHGlobal(memory); }
+            catch (Exception)
+            {
+                if (!closed) ui.SetGlass(null);
+                previous = null;
+                timer.Interval = TimeSpan.FromSeconds(1);
+                if (++failures >= 3) { timer.Stop(); if (!closed && freeze != null) freeze(); }
+            }
+            finally { sampling = false; }
+        }
+
+        internal static ImageSource Texture(byte[] data)
+        {
+            var frame = BitmapSource.Create(Columns, Rows, 96, 96, PixelFormats.Bgr24, null, data, Columns * 3);
+            frame.Freeze();
+            return frame;
+        }
+
+        internal static byte[] Frost(Bitmap source)
+        {
+            var a = new byte[Columns * Rows * 3];
+            using (var reduced = new Bitmap(Columns, Rows, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(reduced))
+                using (var attributes = new ImageAttributes())
+                {
+                    attributes.SetWrapMode(WrapMode.TileFlipXY);
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(source, new Rectangle(0, 0, Columns, Rows), 0, 0, source.Width, source.Height, GraphicsUnit.Pixel, attributes);
+                }
+                var bits = reduced.LockBits(new Rectangle(0, 0, Columns, Rows), ImageLockMode.ReadOnly, reduced.PixelFormat);
+                try { Marshal.Copy(bits.Scan0, a, 0, a.Length); }
+                finally { reduced.UnlockBits(bits); }
+            }
+            // Two separable box passes approximate a 10 DIP Gaussian. Clamp to
+            // the edge so high-contrast windows never create a dark seam.
+            var b = new byte[a.Length];
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int i = 0; i < a.Length; i++)
+                {
+                    int sum = 0, x = (i / 3) % Columns;
+                    for (int k = -2; k <= 2; k++) sum += a[i + Math.Max(-x, Math.Min(Columns - 1 - x, k)) * 3];
+                    b[i] = (byte)(sum / 5);
+                }
+                for (int i = 0; i < a.Length; i++)
+                {
+                    int sum = 0, y = i / (Columns * 3);
+                    for (int k = -2; k <= 2; k++) sum += b[i + Math.Max(-y, Math.Min(Rows - 1 - y, k)) * Columns * 3];
+                    a[i] = (byte)(sum / 5);
+                }
+            }
+            return a;
         }
     }
 }

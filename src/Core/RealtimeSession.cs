@@ -41,7 +41,7 @@ namespace ComputerUse
             return DecideAsync(task, media, ocr + "\n本地连续音频帧：" + audioFrameCount, title, previous, token);
         }
 
-        public async Task<Plan> DecideAsync(string task, RealtimeMediaWindow media, string ocr, string title, string previous, CancellationToken token)
+        public async Task<Plan> DecideAsync(string task, RealtimeMediaWindow media, string ocr, string title, string previous, CancellationToken token, bool reason=false)
         {
             CancellationTokenSource local;
             lock (gate)
@@ -49,9 +49,11 @@ namespace ComputerUse
                 if (active != null) throw new UserError("实时会话已有请求在运行。");
                 local = CancellationTokenSource.CreateLinkedTokenSource(token);
                 active = local; connected = true; latency.Requests++;
+                latency.LastRequestMs = latency.LastFirstByteMs = 0;
             }
             Status("连接中");
             Stopwatch timer = Stopwatch.StartNew();
+            bool recover = false;
             try
             {
                 for (int attempt = 0; attempt < 2; attempt++)
@@ -60,7 +62,7 @@ namespace ComputerUse
                     bool retry = false;
                     try
                     {
-                        Status("分析中");
+                        Status(reason ? "推理中" : "分析中");
                         var images = new List<string>();
                         if (media != null && media.ScreenDataUrls != null)
                         {
@@ -68,13 +70,22 @@ namespace ComputerUse
                             for (int index = first; index < media.ScreenDataUrls.Count; index++)
                             {
                                 string image = media.ScreenDataUrls[index];
-                                if (!String.IsNullOrEmpty(image)) images.Add(image);
+                                if (!String.IsNullOrEmpty(image) && (images.Count == 0 || images[images.Count-1] != image)) images.Add(image);
                             }
                         }
                         string mediaText = media == null ? "" : media.DescribeAudio();
-                        Plan plan = await model.NextAsync(task, images, mediaText + "\n" + ocr, title, previous, local.Token);
+                        Plan plan = await model.RequestAsync(task, images, mediaText + "\n" + ocr, title, previous, recover,
+                            local.Token,media != null && media.HasPinnedOffice,reason && !recover);
+                        local.Token.ThrowIfCancellationRequested();
                         lock (gate) latency.LastRequestMs = timer.ElapsedMilliseconds;
                         return plan;
+                    }
+                    catch (IncompleteReply)
+                    {
+                        local.Token.ThrowIfCancellationRequested();
+                        if (attempt != 0) throw;
+                        recover = true;
+                        Status("重新分析中");
                     }
                     catch (TransientModelError error)
                     {
@@ -90,6 +101,7 @@ namespace ComputerUse
                         Status("重连中");
                         retry = true;
                     }
+                    catch (Exception) { local.Token.ThrowIfCancellationRequested(); throw; }
                     if (retry) await Task.Delay(100, local.Token);
                 }
                 throw new UserError("实时模型会话重试失败。");
@@ -108,14 +120,16 @@ namespace ComputerUse
 
         public void Interrupt()
         {
+            CancellationTokenSource current;
             lock (gate)
             {
                 latency.Interrupts++;
-                if (active != null)
-                {
-                    active.Cancel();
-                    Status("已中断");
-                }
+                current = active;
+            }
+            if (current != null)
+            {
+                try { current.Cancel(); } catch (ObjectDisposedException) { return; }
+                Status("已中断");
             }
         }
 

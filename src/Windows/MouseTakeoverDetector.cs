@@ -22,9 +22,10 @@ namespace ComputerUse
                 return false;
             }
             int dx = x - lastX, dy = y - lastY;
-            lastX = x; lastY = y;
+            // Keep the reference point until a deliberate movement accumulates.
             if (dx * dx + dy * dy < 36) return false;
             if ((now - lastSignal).TotalMilliseconds < 120) return false;
+            lastX = x; lastY = y;
             lastSignal = now;
             return true;
         }

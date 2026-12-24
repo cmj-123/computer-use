@@ -9,12 +9,14 @@ namespace ComputerUse
     {
         public string BaseUrl = "https://api.deepseek.com";
         public string ApiKey = "";
+        public string Display = ""; // Current session only. Empty selects the virtual desktop.
         public string Model = "deepseek-flash";
         public string SystemPrompt = "";
         public bool Stream = false;
         public bool SpeechEnabled = true;
         public bool DeepSeekAsrEnabled = false;
-        public string Mode = "review";
+        public string Mode = "independent";
+        public bool Independent { get { return ControlMode == ControlMode.Independent; } }
         public string Locale = "zh-Hans-CN";
         public int CaptureIntervalMs = 100;
         public int VisionMaxWidth = 1280;
@@ -26,7 +28,7 @@ namespace ComputerUse
             get
             {
                 ControlMode value;
-                return Enum.TryParse<ControlMode>(Mode, true, out value) ? value : ControlMode.Review;
+                return Enum.TryParse<ControlMode>(Mode, true, out value) && Enum.IsDefined(typeof(ControlMode), value) ? value : ControlMode.Review;
             }
         }
 
@@ -40,10 +42,10 @@ namespace ComputerUse
             }
         }
 
-        public static AppSettings Load()
+        public static AppSettings Load(string file = null)
         {
             var result = new AppSettings();
-            string path = Path;
+            string path = file ?? Path;
             if (!File.Exists(path)) return result;
             try
             {
@@ -68,7 +70,7 @@ namespace ComputerUse
             return result;
         }
 
-        public void Save()
+        public void Save(string file = null)
         {
             var map = new Dictionary<string, object>
             {
@@ -86,7 +88,7 @@ namespace ComputerUse
                 {"vision_jpeg_quality", VisionJpegQuality},
                 {"ocr_mode", OcrMode}
             };
-            string path = Path, temp = path + ".tmp";
+            string path = file ?? Path, temp = path + ".tmp";
             File.WriteAllText(temp, Json.Encode(map), new UTF8Encoding(false));
             if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
         }

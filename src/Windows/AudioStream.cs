@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace ComputerUse
 {
@@ -48,7 +50,7 @@ namespace ComputerUse
     // optional ContinuousAsrStream decides when a window is uploaded.
     internal sealed class MicrophoneStream : IAudioFrameSource, IDisposable
     {
-        const int WAVE_MAPPER = -1, CALLBACK_FUNCTION = 0x00030000, WAVE_FORMAT_PCM = 1, MM_WIM_DATA = 0x3C0;
+        const int WAVE_MAPPER = -1, CALLBACK_EVENT = 0x00050000, WAVE_FORMAT_PCM = 1, WHDR_DONE = 1;
         [StructLayout(LayoutKind.Sequential)] struct WAVEFORMATEX
         {
             public ushort wFormatTag, nChannels; public uint nSamplesPerSec, nAvgBytesPerSec;
@@ -56,15 +58,13 @@ namespace ComputerUse
         }
         [StructLayout(LayoutKind.Sequential)] struct WAVEHDR
         {
-            public IntPtr lpData; public uint dwBufferLength, dwBytesRecorded, dwUser, dwFlags, dwLoops;
+            public IntPtr lpData; public uint dwBufferLength, dwBytesRecorded; public IntPtr dwUser; public uint dwFlags, dwLoops;
             public IntPtr lpNext, reserved;
         }
-        delegate void WaveInProc(IntPtr hWaveIn, uint message, IntPtr instance, IntPtr parameter1, IntPtr parameter2);
-        [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr handle, int device, ref WAVEFORMATEX format, WaveInProc callback, IntPtr instance, int flags);
+        [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr handle, int device, ref WAVEFORMATEX format, IntPtr callback, IntPtr instance, int flags);
         [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr handle, IntPtr header, int size);
         [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr handle, IntPtr header, int size);
         [DllImport("winmm.dll")] static extern int waveInStart(IntPtr handle);
-        [DllImport("winmm.dll")] static extern int waveInStop(IntPtr handle);
         [DllImport("winmm.dll")] static extern int waveInReset(IntPtr handle);
         [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr handle, IntPtr header, int size);
         [DllImport("winmm.dll")] static extern int waveInClose(IntPtr handle);
@@ -72,7 +72,8 @@ namespace ComputerUse
         readonly object gate = new object();
         readonly List<IntPtr> headers = new List<IntPtr>();
         readonly List<IntPtr> buffers = new List<IntPtr>();
-        readonly WaveInProc callback;
+        AutoResetEvent ready;
+        Thread worker;
         readonly AudioRingBuffer ring;
         IntPtr handle;
         volatile bool running;
@@ -80,7 +81,6 @@ namespace ComputerUse
         public MicrophoneStream(int capacity = 12)
         {
             ring = new AudioRingBuffer(capacity);
-            callback = OnWaveMessage;
         }
         public bool IsRunning { get { lock (gate) return running; } }
         public IList<AudioFrame> Snapshot() { return ring.Snapshot(); }
@@ -90,14 +90,17 @@ namespace ComputerUse
             lock (gate)
             {
                 if (running) return true;
+                if (handle != IntPtr.Zero) StopLocked();
                 var format = new WAVEFORMATEX
                 {
                     wFormatTag = WAVE_FORMAT_PCM, nChannels = 1, nSamplesPerSec = 16000,
                     wBitsPerSample = 16, nBlockAlign = 2, nAvgBytesPerSec = 32000, cbSize = 0
                 };
-                if (waveInOpen(out handle, WAVE_MAPPER, ref format, callback, IntPtr.Zero, CALLBACK_FUNCTION) != 0)
+                ready = new AutoResetEvent(false);
+                if (waveInOpen(out handle, WAVE_MAPPER, ref format, ready.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT) != 0)
                 {
                     handle = IntPtr.Zero;
+                    ready.Dispose(); ready = null;
                     return false;
                 }
                 try
@@ -113,6 +116,8 @@ namespace ComputerUse
                     }
                     Check(waveInStart(handle));
                     running = true;
+                    worker = new Thread(Drain) { IsBackground = true, Name = "Computer Use microphone" };
+                    worker.Start();
                     return true;
                 }
                 catch
@@ -123,21 +128,34 @@ namespace ComputerUse
             }
         }
 
-        void OnWaveMessage(IntPtr wave, uint message, IntPtr instance, IntPtr parameter1, IntPtr parameter2)
+        // Never call waveInAddBuffer from a WinMM callback. The driver only
+        // signals an event and our worker drains completed headers in order.
+        void Drain()
         {
-            if (message != MM_WIM_DATA || parameter1 == IntPtr.Zero) return;
+            int index = 0;
             try
             {
-                var header = (WAVEHDR)Marshal.PtrToStructure(parameter1, typeof(WAVEHDR));
-                int count = (int)Math.Min(header.dwBytesRecorded, header.dwBufferLength);
-                if (count > 0)
+                while (running)
                 {
-                    var pcm = new byte[count]; Marshal.Copy(header.lpData, pcm, 0, count); ring.Add(pcm);
+                    ready.WaitOne(250);
+                    while (running)
+                    {
+                        IntPtr next = headers[index];
+                        var header = (WAVEHDR)Marshal.PtrToStructure(next,typeof(WAVEHDR));
+                        if ((header.dwFlags & WHDR_DONE) == 0) break;
+                        int count = (int)Math.Min(header.dwBytesRecorded,header.dwBufferLength);
+                        if (count > 0)
+                        {
+                            var pcm = new byte[count];
+                            Marshal.Copy(header.lpData,pcm,0,count);
+                            ring.Add(pcm);
+                        }
+                        if (running) Check(waveInAddBuffer(handle,next,Marshal.SizeOf(typeof(WAVEHDR))));
+                        index = (index+1)%headers.Count;
+                    }
                 }
-                IntPtr current = handle;
-                if (running && current != IntPtr.Zero) waveInAddBuffer(current, parameter1, Marshal.SizeOf(typeof(WAVEHDR)));
             }
-            catch { }
+            catch (Exception) { running = false; }
         }
 
         static void Check(int result)
@@ -150,18 +168,30 @@ namespace ComputerUse
             lock (gate) StopLocked();
         }
 
+        public Task ReleaseAsync()
+        {
+            // Detach immediately. Some audio drivers take hundreds of ms to
+            // close. They must not hold up the stop button or keyboard hook.
+            running = false;
+            return Task.Run((Action)Dispose);
+        }
+
         void StopLocked()
         {
             running = false;
+            if (ready != null) ready.Set();
+            if (worker != null && worker.IsAlive) worker.Join();
+            worker = null;
             if (handle != IntPtr.Zero)
             {
-                try { waveInStop(handle); waveInReset(handle); } catch { }
+                try { waveInReset(handle); } catch { }
                 foreach (IntPtr header in headers) try { waveInUnprepareHeader(handle, header, Marshal.SizeOf(typeof(WAVEHDR))); } catch { }
                 try { waveInClose(handle); } catch { }
             }
             foreach (IntPtr header in headers) try { Marshal.FreeHGlobal(header); } catch { }
             foreach (IntPtr data in buffers) try { Marshal.FreeHGlobal(data); } catch { }
             headers.Clear(); buffers.Clear(); handle = IntPtr.Zero;
+            if (ready != null) { ready.Dispose(); ready = null; }
         }
     }
 }

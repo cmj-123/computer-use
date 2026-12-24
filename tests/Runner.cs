@@ -9,9 +9,10 @@ using System.Threading.Tasks;
 
 namespace ComputerUse.Tests
 {
-    internal static class Runner
+    internal static partial class Runner
     {
         static int passed, failed;
+        [STAThread]
         static void Main()
         {
             Test("Json accepts object and rejects duplicate", delegate
@@ -51,17 +52,14 @@ namespace ComputerUse.Tests
             });
             Test("Settings round trip uses bounded fields", delegate
             {
-                string old = AppSettings.Path;
-                string backup = old + ".test-backup";
-                if (File.Exists(backup)) File.Delete(backup);
-                if (File.Exists(old)) File.Move(old, backup);
+                string old = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".json");
                 try
                 {
-                    var settings = AppSettings.Load(); settings.BaseUrl = "http://localhost:1"; settings.CaptureIntervalMs = 123; settings.DeepSeekAsrEnabled = true; settings.Save();
-                    var loaded = AppSettings.Load();
+                    var settings = AppSettings.Load(old); settings.BaseUrl = "http://localhost:1"; settings.CaptureIntervalMs = 123; settings.DeepSeekAsrEnabled = true; settings.Save(old);
+                    var loaded = AppSettings.Load(old);
                     Equal("http://localhost:1", loaded.BaseUrl); Equal(123, loaded.CaptureIntervalMs); IsTrue(loaded.DeepSeekAsrEnabled);
                 }
-                finally { if (File.Exists(old)) File.Delete(old); if (File.Exists(backup)) File.Move(backup, old); }
+                finally { if (File.Exists(old)) File.Delete(old); }
             });
             Test("Execution gate pauses and resumes", delegate
             {
@@ -131,7 +129,7 @@ namespace ComputerUse.Tests
             {
                 var source = new FakeAudioSource();
                 DateTime now = DateTime.UtcNow;
-                for (int i = 0; i < 12; i++) source.Frames.Add(new AudioFrame(new byte[] { 1 }, now.AddMilliseconds(i * 100), i + 1));
+                source.AddPhrase(now);
                 var transcriber = new BlockingTranscriber();
                 var stream = new ContinuousAsrStream(transcriber, source);
                 stream.Start(); Thread.Sleep(120); stream.Stop();
@@ -142,7 +140,7 @@ namespace ComputerUse.Tests
             {
                 var source = new FakeAudioSource();
                 DateTime now = DateTime.UtcNow;
-                for (int i = 0; i < 12; i++) source.Frames.Add(new AudioFrame(new byte[] { 1 }, now.AddMilliseconds(i * 100), i + 1));
+                source.AddPhrase(now);
                 var transcriber = new RecoveringTranscriber(source, now);
                 var completed = new ManualResetEvent(false);
                 string text = "";
@@ -401,6 +399,10 @@ namespace ComputerUse.Tests
                         IsTrue(text != null);
                     }
                 });
+            InteractionTests();
+            RecoveryTests();
+            IndependentTests();
+            GlassTests();
             Console.WriteLine("通过 {0} 项，失败 {1} 项。", passed, failed);
             Environment.ExitCode = failed == 0 ? 0 : 1;
         }
@@ -466,6 +468,11 @@ namespace ComputerUse.Tests
         sealed class FakeAudioSource : IAudioFrameSource
         {
             public readonly IList<AudioFrame> Frames = new List<AudioFrame>();
+            public void AddPhrase(DateTime now)
+            {
+                for (int i = 0; i < 12; i++)
+                    Frames.Add(new AudioFrame(new byte[] { 0, (byte)(i < 7 ? 4 : 0) }, now.AddMilliseconds(Frames.Count * 100), Frames.Count+1));
+            }
             public IList<AudioFrame> Snapshot() { return new List<AudioFrame>(Frames); }
         }
 
@@ -492,8 +499,7 @@ namespace ComputerUse.Tests
                 Attempts++;
                 if (Attempts <= 2)
                 {
-                    int first = source.Frames.Count + 1;
-                    for (int i = 0; i < 8; i++) source.Frames.Add(new AudioFrame(new byte[] { 2 }, start.AddMilliseconds((first + i) * 100), first + i));
+                    source.AddPhrase(start);
                     throw new InvalidOperationException("temporary transcription failure");
                 }
                 return Task.FromResult("恢复");

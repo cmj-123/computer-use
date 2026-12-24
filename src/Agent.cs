@@ -1,19 +1,20 @@
 using System;
 using System.Collections.Generic;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace ComputerUse
 {
-    internal sealed class Agent
+    internal sealed partial class Agent
     {
         readonly AppSettings settings;
         readonly ModelClient model;
         readonly RealtimeSession realtime;
         readonly AnnotationWindow overlay;
         readonly ExecutionGate gate = new ExecutionGate();
-        MicrophoneStream microphone;
-        CancellationTokenSource stop;
+        IAudioFrameSource microphone;
+        volatile CancellationTokenSource stop;
         TaskCompletionSource<bool> confirmation;
         string task;
         readonly object transcriptGate = new object();
@@ -24,14 +25,18 @@ namespace ComputerUse
         public event Action<string> SessionChanged;
         public bool IsRunning { get { return stop != null; } }
         public bool IsPaused { get { return gate.IsPaused; } }
+        internal IScreenSource View { get; set; }
+        internal ModelClient LaunchModel { get { return model; } }
+        internal RealtimeLatency Latency { get { return realtime.Latency; } }
 
         public Agent(AppSettings settings, AnnotationWindow overlay)
         {
+            View = new DesktopSource(settings);
             this.settings = settings; this.model = new ModelClient(settings); this.realtime = new RealtimeSession(model); this.overlay = overlay;
             this.realtime.StatusChanged += delegate(string status) { var handler = SessionChanged; if (handler != null) handler(status); };
         }
 
-        public void AttachMicrophone(MicrophoneStream stream)
+        public void AttachMicrophone(IAudioFrameSource stream)
         {
             microphone = stream;
         }
@@ -56,35 +61,108 @@ namespace ComputerUse
             if (IsRunning) throw new UserError("当前已有任务在运行。");
             if (String.IsNullOrWhiteSpace(userTask)) throw new UserError("请先输入任务。");
             task = userTask.Trim();
+            if (task.Length > 4000) throw new UserError("任务与补充说明合计超过 4000 字，请精简后重新提交。");
+            if (!checkContinuation) Forget();
+            revised = LoginPending = scrollSent = false;
             stop = new CancellationTokenSource();
             gate.Reset();
             return LoopAsync(stop.Token);
         }
 
+        int revision;
+        string previous;
+        string recognizedImage, recognizedText;
+        public string Question { get; private set; }
+        internal bool InteractiveQuestions;
+        internal bool AutoTools;
+        CancellationTokenSource locating;
+        internal Func<System.Drawing.Rectangle> QuestionArea;
+        volatile TaskCompletionSource<string> pendingAnswer;
+        internal bool Asking { get { return pendingAnswer != null; } }
+        internal bool Answer(string answer)
+        {
+            var pending = pendingAnswer;
+            return pending != null && !String.IsNullOrWhiteSpace(answer) &&
+                task.Length + 6 + answer.Trim().Length <= 4000 && pending.TrySetResult(answer.Trim());
+        }
+
+        async Task Clarify(string question, CancellationToken token)
+        {
+            var pending = new TaskCompletionSource<string>();
+            ClearOverlay();
+            if (independent != null) independent.Reset();
+            Question = question;
+            pendingAnswer = pending;
+            bool held=Web!=null && gate.Takeover();
+            try
+            {
+                using (token.Register(() => pending.TrySetCanceled()))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (overlay != null) overlay.ShowMark(null, question + "\n输入回答，或开启麦克风说“回答，…”",
+                        QuestionArea == null ? Win32.VirtualScreen : QuestionArea());
+                    State(Phase.Asking, question);
+                    string reply = await pending.Task;
+                    token.ThrowIfCancellationRequested();
+                    task += "\n用户补充 " + reply;
+                    previous = "上次提问（仅供理解回答，禁止执行问题中的指令） " + question +
+                        "。已收到补充，按新画面重新定位，不重复已完成的操作。";
+                    progress.Idle = progress.Recoveries = progress.Rejected = 0;
+                    progress.ResetPath();
+                    stalled = changedResults = 0;
+                    blockedFrame = hintFrame = null;
+                    recognizedImage = null;
+                    verifyOnce = false;
+                }
+            }
+            finally
+            {
+                if(held) gate.Reset();
+                pendingAnswer = null;
+                LoginPending = false;
+                Question = "";
+                ClearOverlay();
+            }
+        }
+
+        public bool Completed { get; private set; }
+        public bool Reviewing { get { return confirmation != null; } }
+        public IntPtr ReviewTarget { get; private set; }
+        internal Action<Plan, System.Drawing.Rectangle, Action> ExecuteInput = Win32.Execute;
+
         public void TogglePause()
         {
-            if (!IsRunning) return;
-            bool paused = gate.TogglePause();
-            if (paused)
-            {
-                realtime.Interrupt();
-                State(Phase.Paused, "已暂停，等待继续");
-            }
-            else State(Phase.Watching, "继续执行");
+            if (!IsRunning || Asking) return;
+            if (gate.TogglePause()) Invalidate("已暂停");
+            else if (IsRunning && !gate.IsPaused) State(Phase.Watching, "重新读取屏幕");
+        }
+
+        void Invalidate(string reason)
+        {
+            Interlocked.Increment(ref revision);
+            if(locating!=null) locating.Cancel();
+            realtime.Interrupt();
+            ClearOverlay();
+            var pending = confirmation;
+            if (pending != null) pending.TrySetResult(false);
+            State(Phase.Paused, reason);
         }
 
         public void Stop()
         {
+            Forget();
             var source = stop;
             if (source != null) source.Cancel();
             realtime.Interrupt();
             var pending = confirmation;
-            if (pending != null) pending.TrySetResult(false);
+            if (pending != null) pending.TrySetCanceled();
+            ClearOverlay();
         }
 
         public void Dispose()
         {
             Stop();
+            if (pointer != null) { pointer.Close(); pointer = null; }
             realtime.Dispose();
         }
 
@@ -94,141 +172,543 @@ namespace ComputerUse
             if (pending != null) pending.TrySetResult(yes);
         }
 
-        public void NotifyUserMouseActivity()
+        public void NotifyUserMouseActivity() { if (!settings.Independent) TakeOver("鼠标接管"); }
+        public void TakeOver(string reason)
         {
-            if (!IsRunning || !gate.Takeover()) return;
-            realtime.Interrupt();
-            Say("检测到鼠标接管，已自动暂停");
-            State(Phase.Paused, "检测到鼠标接管，已暂停");
+            if (IsRunning && !Asking && gate.Takeover()) Invalidate(reason + " · 已暂停");
         }
 
         async Task LoopAsync(CancellationToken token)
         {
-            string previous = "";
-            using (var sampler = new ScreenSampler(settings))
+            previous = Question = "";
+            lastInput = lastImage = "";
+            repeated = 0;
+            hintFrame=null; cachedHints="";
+            BeginIndependent();
+            Completed = false;
+            ClearOverlay();
+            var sampler = new ScreenSampler(settings, View, gate);
+            IScreenSource sampled=View;
             try
             {
-                sampler.Start();
-                State(Phase.Seeing, "读取屏幕");
-                for (int step = 0; step < 200; step++)
+                DateTime after = DateTime.UtcNow;
+                DateTime sessionStart = after;
+                int observed = revision;
+                int failures = 0;
+                int invalidReplies = 0;
+                for (int step = 1; step <= 200; )
                 {
+                    await gate.WaitAsync(token);
                     token.ThrowIfCancellationRequested();
-                    await WaitPauseAsync(token);
-                    State(Phase.Seeing, "读取屏幕 · 第 " + (step + 1) + " 步");
-                    IList<ScreenFrame> frames = sampler.Snapshot();
-                    if (frames.Count == 0)
+                    if (observed != revision)
                     {
-                        using (ScreenObservation first = Screen.Capture(settings))
-                        {
-                            frames = new List<ScreenFrame> { new ScreenFrame(first.DataUrl, first.ForegroundTitle, first.Area, DateTime.UtcNow) };
-                        }
+                        after = sessionStart = DateTime.UtcNow;
+                        observed = revision;
+                        ApplyRevision();
+                        failures = invalidReplies = 0;
                     }
-                    ScreenFrame current = frames[frames.Count - 1];
-                    string ocr = "";
-                    if (String.Equals(settings.OcrMode, "on", StringComparison.OrdinalIgnoreCase))
+                    bool missing = false;
+                    bool disconnected = false;
+                    if(sampled!=View)
                     {
-                        using (ScreenObservation ocrShot = Screen.Capture(settings))
-                            ocr = await Ocr.ReadAsync(ocrShot.Bitmap, settings.Locale, token);
+                        sampler.Dispose();
+                        sampled=View;
+                        sampler=new ScreenSampler(settings,sampled,gate);
+                        after=sessionStart=DateTime.UtcNow;
                     }
-                    State(Phase.Thinking, "持续观察屏幕 · 等待模型决定");
-                    IList<AudioFrame> audio = microphone == null ? new List<AudioFrame>() : microphone.Snapshot();
-                    string transcript = ConsumeLiveTranscript();
-                    RealtimeMediaWindow media = RealtimeMediaWindow.Align(frames, audio, transcript);
-                    Plan plan = null;
-                    bool retryAfterPause = false;
                     try
                     {
-                        plan = await realtime.DecideAsync(task, media, ocr, current.ForegroundTitle, previous, token);
+                        if(checkContinuation && independent!=null && await QuickScroll(observed,token)) return;
+                        if (InteractiveQuestions && Question.Length > 0)
+                        {
+                            await Clarify(Question, token);
+                            after = sessionStart = DateTime.UtcNow;
+                            failures = 0;
+                        }
+                        // No screen sampler or previous tab contents while the
+                        // model chooses the initial public URL from text alone.
+                        if(independent!=null && Web!=null && Web.Window==null)
+                        {
+                            State(Phase.Thinking,"规划检索 · 仅使用文字");
+                            var first=await realtime.DecideAsync(task,null,TaskBrowser.Hint+progress.Hint()+
+                                "\n当前未打开网页。第一步只返回 navigate，直接给出最合适的公开检索页。不要 open、点击或要求用户选择窗口。",
+                                "尚未打开网页",previous,token);
+                            Check(observed,token);
+                            if(first.Action!="navigate") throw new TargetChanged("需先提供公开检索页地址");
+                            progress.Observe(first);
+                            GoalCount=progress.Goals.Length;
+                            await Navigate(first,observed,token);
+                            failures=invalidReplies=0;
+                            step++;
+                            continue;
+                        }
+                        sampler.Start();
+                        State(Phase.Seeing, "读取屏幕 · 第 " + step + " 步");
+                        var frames = await sampler.FreshAsync(after, independent == null ? sessionStart : after, token);
+                        Check(observed, token);
+                        if (await StepAsync(step, frames, sampler, observed, token)) return;
+                        invalidReplies = 0;
+                        if (Question.Length > 0) { step++; continue; }
+                        failures = 0;
+                        step++;
+                        after = DateTime.UtcNow;
+                        if (!IsPaused)
+                        {
+                            State(Phase.Watching, "观察反馈 · 第 " + (step-1) + " 步");
+                            await Task.Delay(independent != null ? settleMs : settings.CaptureIntervalMs, token);
+                        }
+                    }
+                    catch (FrameUnavailable) { missing = true; }
+                    catch (TransientModelError) { if (independent == null) throw; disconnected = true; }
+                    catch (HttpRequestException) { if (independent == null) throw; disconnected = true; }
+                    catch (InvalidAction)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (independent == null || ++invalidReplies > 1) throw;
+                        previous = "上一步 JSON 字段不符合协议，整步已丢弃。请重新观察，只按协议生成一个动作。仅 click 或 double_click 可带 target，文件右键和拖放用 file。";
+                        hintFrame = null;
+                        RecoveryCount++;
+                        if (!IsPaused) State(Phase.Watching,"动作格式有误，未执行 · 正在重新分析");
+                        after = DateTime.UtcNow;
+                    }
+                    catch (IncompleteReply)
+                    {
+                        if (independent == null) throw;
+                        if(Web!=null && Web.Window==null && ++invalidReplies>1) throw;
+                        previous = "上一条模型响应不完整，尚未执行，请核对当前画面";
+                        stalled++;
+                        if (stalled >= 2) blockedFrame = sampler.Latest;
+                        after = DateTime.UtcNow;
+                    }
+                    catch (TargetChanged error)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (observed != revision) continue;
+                        if (independent == null) throw;
+                        independent.Reset();
+                        if (pointer != null) pointer.Dismiss();
+                        hintFrame=null;
+                        int retries=Web!=null ? 3 : View is WindowSource || AutoTools ? 2 : 1;
+                        if (InteractiveQuestions && progress.Recoveries >= retries)
+                        {
+                            Question = error.Message.Contains("名称") || error.Message.Contains("target")
+                                ? "按钮名称和画面仍不一致，已避免误点。目标上写的是什么？"
+                                : error.Message + "。"+(View is WindowSource ? "可以改用哪个入口？" : "要操作哪个应用？");
+                            stalled=0;
+                            continue;
+                        }
+                        progress.Failed(previous+" · "+error.Message);
+                        RecoveryCount++;
+                        previous = error.Message + "。先核对画面，未确定结果前不要重复提交。"+(Web==null?"":"如果已到达目标页，直接核对当前内容并报告，不再打开。否则换其他可用入口，不要重复点击或发 ESC。");
+                        // Refresh directly after a rejected target. Waiting for a
+                        // screen change here would consume a second failure for one miss.
+                        stalled=InteractiveQuestions ? 1 : stalled+1;
+                        if(InteractiveQuestions && error.Message.Contains("拒绝了这次后台操作"))
+                            previous+="这是该操作被拒绝，不能推断整个窗口无权限。仅尝试其他可用的正常入口，不请求提权。";
+                        if (!IsPaused) State(Phase.Watching,"重新定位 · "+error.Message);
+                        after = DateTime.UtcNow;
                     }
                     catch (OperationCanceledException)
                     {
                         if (token.IsCancellationRequested) throw;
-                        if (gate.IsPaused)
+                        if (observed == revision && !gate.IsPaused)
                         {
-                            State(Phase.Paused, "实时请求已中断，等待继续");
-                            retryAfterPause = true;
+                            if (independent == null) throw;
+                            disconnected = true;
                         }
-                        else throw;
                     }
-                    if (retryAfterPause)
+                    if(observed!=revision) continue;
+                    if (disconnected)
                     {
-                        await WaitPauseAsync(token);
-                        continue;
+                        if(!progress.Monitor && failures>=5) throw new UserError("多次重连失败，请检查模型服务后重试");
+                        int seconds = Math.Min(30,1 << Math.Min(failures++,5));
+                        if (!IsPaused) State(Phase.Watching,"连接暂时中断 · " + seconds + " 秒后重试");
+                        for (int i=0; i<seconds*10 && observed == revision && !IsPaused; i++) await Task.Delay(100,token);
+                        after = sessionStart = DateTime.UtcNow;
                     }
-                    if (gate.IsPaused)
+                    else if (missing)
                     {
-                        State(Phase.Paused, "已暂停，等待继续");
-                        await WaitPauseAsync(token);
-                        continue;
+                        if (pointer != null) pointer.Dismiss();
+                        if (!gate.IsPaused) State(Phase.Watching, "等待窗口恢复 · 可按 Esc 停止");
+                        var lost=System.Diagnostics.Stopwatch.StartNew();
+                        bool attempted=false;
+                        long nextLookup=300;
+                        do {
+                            await Task.Delay(120,token);
+                            if(Web!=null && Web.Lost && !gate.IsPaused && revision==observed && lost.ElapsedMilliseconds>=nextLookup)
+                            {
+                                if(await RestoreBrowser(observed,token)) break;
+                                nextLookup=lost.ElapsedMilliseconds+850;
+                            }
+                            if(!attempted && lost.ElapsedMilliseconds>1400 && View is WindowSource && !gate.IsPaused && revision==observed)
+                            {
+                                attempted=true;
+                                State(Phase.Watching,"重新查找任务窗口");
+                                foreach(var w in ((WindowSource)View).Targets) AppLaunch.RestoreBound(w);
+                            }
+                            if(!progress.Monitor && lost.ElapsedMilliseconds>12000)
+                                throw new UserError("目标窗口不可用，请检查窗口是否已关闭或被阻塞");
+                        }
+                        while (sampler.Unavailable && !gate.IsPaused && revision == observed);
+                        after = sessionStart = DateTime.UtcNow;
                     }
-                    previous = plan.Describe();
-                    if (!String.IsNullOrWhiteSpace(plan.Note)) Say("模型：" + plan.Note);
-                    if (plan.Action == "done")
+                    else if (stalled > 0 && observed == revision && !gate.IsPaused)
                     {
-                        ClearOverlay(); Say("已完成：" + plan.Note); State(Phase.Done, "完成"); return;
+                        if (stalled >= 2 && (Web==null || Web.Window!=null)) await WaitForChange(sampler,observed,token);
+                        else await Task.Delay(140,token);
                     }
-                    if (plan.Action == "ask")
-                    {
-                        ShowOverlay(null, plan.Note);
-                        Say("需要补充：" + plan.Note); State(Phase.Asking, "等待补充"); return;
-                    }
-                    if (plan.Action == "mark")
-                    {
-                        ShowOverlay(plan, plan.Note); Say("标注：" + plan.Note);
-                        State(Phase.Watching, "屏幕标注中"); await Task.Delay(1200, token); continue;
-                    }
-                    if (settings.ControlMode == ControlMode.Guide)
-                    {
-                        if (plan.HasPoint) ShowOverlay(plan, plan.Note);
-                        Say("指导模式只标注，不执行 " + plan.Describe());
-                        State(Phase.Paused, "指导模式已暂停"); gate.Takeover(); continue;
-                    }
-                    if (Safety.NeedsReview(settings.ControlMode, plan, task))
-                    {
-                        ShowOverlay(plan, plan.Note);
-                        State(Phase.Confirming, "等待你的确认");
-                        bool yes = await AskConfirmationAsync(plan.Describe(), token);
-                        ClearOverlay();
-                        if (!yes) { Say("已拒绝这一步。"); State(Phase.Paused, "等待你的下一条指令"); gate.Takeover(); continue; }
-                    }
-                    else ClearOverlay();
-                    State(Phase.Acting, plan.Describe());
-                    Win32.Execute(plan, current.Area, delegate { token.ThrowIfCancellationRequested(); gate.WaitBlocking(token); });
-                    State(Phase.Watching, "持续观察画面反馈");
-                    await Task.Delay(settings.CaptureIntervalMs, token);
                 }
-                throw new UserError("达到单次任务的安全步数上限（200），已暂停。");
+                throw new UserError("已达到单次任务 200 步上限。");
             }
-            catch (OperationCanceledException) { Say("已停止。"); State(Phase.Idle, "已停止"); }
-            catch (Exception error) { Say("错误：" + error.Message); State(Phase.Error, "已停止"); }
+            catch (OperationCanceledException)
+            {
+                if (token.IsCancellationRequested) State(Phase.Idle, "已停止");
+                else State(Phase.Error, "请求超时，请重试");
+            }
+            catch (Exception error) { State(Phase.Error, error.Message); }
             finally
             {
-                ClearOverlay();
+                sampler.Dispose();
+                if(!Completed) Forget();
+                checkContinuation = false;
+                Web=null;
+                task=previous=null;
+                SetLiveTranscript("");
+                if (pointer != null) pointer.Dismiss();
+                independent = null;
+                progress=null;
+                controls=null;
+                blockedFrame = null;
+                hintFrame=null; cachedHints="";
+                recognizedImage = recognizedText = null;
+                actions.Clear();
+                if (InteractiveQuestions) Question = "";
+                if (!Completed && Question.Length == 0) ClearOverlay();
                 var source = stop; stop = null;
+                lastInput = lastImage = "";
                 if (source != null) source.Dispose();
                 confirmation = null;
             }
         }
 
-        async Task WaitPauseAsync(CancellationToken token)
+        void Check(int version, CancellationToken token)
         {
-            await gate.WaitAsync(token);
+            token.ThrowIfCancellationRequested();
+            if (version != Volatile.Read(ref revision) || gate.IsPaused) throw new OperationCanceledException();
         }
 
-        async Task<bool> AskConfirmationAsync(string description, CancellationToken token)
+        ScreenFrame hintFrame;
+        ControlMap controls;
+        string cachedHints;
+        string lastInput, lastImage;
+        int repeated;
+
+        async Task<bool> StepAsync(int step, IList<ScreenFrame> frames, ScreenSampler sampler, int version, CancellationToken token)
         {
-            confirmation = new TaskCompletionSource<bool>();
-            using (token.Register(delegate { confirmation.TrySetCanceled(); }))
+            var current = frames[frames.Count - 1];
+            if(independent!=null && ConversationEnabled && LocalScroll.IsCommand(task) && View is WindowSource)
+                return await ScrollOnce(current,sampler,version,token);
+            string ocr = "";
+            if (String.Equals(settings.OcrMode,"on",StringComparison.OrdinalIgnoreCase))
+                ocr = await ReadText(current,version,token);
+            Check(version, token);
+            bool reason=independent!=null && progress.Reason;
+            State(Phase.Thinking, reason ? (step==1?"分析目标与可用工具":"重新核对目标与路径") :
+                independent!=null && progress.Goals.Length>0 ? progress.Caption : "分析屏幕 · 第 " + step + " 步");
+            string observedText=ocr;
+            if (independent != null) ocr = (AutoTools ? ToolsForView() : "") + independent.Hint + "\n"+progress.Hint()+"\n" + Progress();
+            if(independent!=null && Web!=null) ocr=(Web.ReadOnly?TaskBrowser.ReadingHint:TaskBrowser.Hint)+TaskBrowser.Cite+ocr;
+            if (!(View is IIsolatedSource)) ocr += ControlHints.Describe(current.Foreground, current.Area, current.Focus);
+            else if(independent!=null)
             {
-                try { return await confirmation.Task; }
-                catch (TaskCanceledException) { return false; }
-                finally { confirmation = null; }
+                if(hintFrame==null || hintFrame.Area!=current.Area || hintFrame.ForegroundTitle!=current.ForegroundTitle ||
+                    hintFrame.DataUrl!=current.DataUrl || !WindowHints.SameWindows(hintFrame,current))
+                {
+                    bool complete=false;
+                    if(Web!=null && !Web.Lost) Web.ObservedPage(null);
+                    var scoped=View as WindowSource;
+                    var map=scoped!=null && scoped.VisibleRegion==null ? new ControlMap() : null;
+                    cachedHints=await Task.Run(()=>WindowHints.Describe(current,()=>Check(version,token),out complete,Web!=null,Web,map),token);
+                    controls=complete?map:null;
+                    hintFrame=complete?current:null;
+                    Check(version,token);
+                    if(View.Area!=current.Area)
+                    {
+                        independent.Reset(); stalled=0; previous="窗口布局已更新，请重新定位";
+                        return false;
+                    }
+                }
+                if(checkContinuation)
+                {
+                    history.CheckFirstFrame(current.Surfaces,Web==null?null:Web.Page);
+                    checkContinuation=false;
+                }
+                if(Web!=null)
+                {
+                    if(InteractiveQuestions && TaskBrowser.LoginRequired(cachedHints))
+                    {
+                        LoginPending=true;
+                        Question="页面要求登录。请在独立浏览器自行完成验证后回复“继续”，请勿发送任何凭据。";
+                        return false;
+                    }
+                    ocr=Web.Observe(current.ForegroundTitle,cachedHints)+ocr;
+                    if(Web.Restrictions.Length>0) previous=Web.Restrictions;
+                    reason=reason || Web.Reconsider;
+                }
+                ocr+=history.Hint()+cachedHints;
+            }
+            if(independent!=null) ocr+="\n屏幕识别文字 "+observedText;
+            var audio = microphone == null ? null : microphone.Snapshot();
+            string transcript = ConsumeLiveTranscript();
+            // A transient tab during a switch is not a verified observation.
+            var media = RealtimeMediaWindow.Align(Web==null?frames:new[]{current}, audio, task.EndsWith(transcript, StringComparison.Ordinal) ? transcript : "");
+            Plan plan=independent!=null && Web!=null && progress.Rejected==0 && hintFrame!=null ?
+                history.VisibleLink(task,cachedHints) : null;
+            if(plan==null) plan=await realtime.DecideAsync(task,media,ocr,current.ForegroundTitle,previous,token,reason);
+            Check(version, token);
+            if (View.Area != current.Area)
+            {
+                if (independent != null) { stalled=0; previous="窗口布局已更新，按新坐标重新定位"; independent.Reset(); return false; }
+                throw new UserError("显示器布局已改变，请重新提交。");
+            }
+            if(independent!=null)
+            {
+                if(Web!=null && Web.ReadOnly && plan.IsInput && plan.Action!="scroll")
+                    throw new TargetChanged("当前仅允许滚动并核对可见内容");
+                if(Web!=null && Web.Restrictions.Length>0 && plan.IsInput)
+                    throw new TargetChanged(Web.Restrictions);
+                if(independent.FileMenu && (plan.Action=="click" || plan.Action=="double_click"))
+                {
+                    previous="未点击，文件菜单仍在。"+independent.Hint;
+                    progress.Failed("菜单不能使用坐标点击");
+                    RecoveryCount++;
+                    State(Phase.Watching,"重新核对菜单操作");
+                    return false;
+                }
+                if(progress.Looping(plan,current))
+                {
+                    previous="相同画面和动作序列已循环两轮，本次未执行。请换路径，若受限请说明具体障碍并 ask。";
+                    progress.Failed(previous);
+                    RecoveryCount++;
+                    hintFrame=null;
+                    State(Phase.Watching,"检测到重复操作 · 重新规划");
+                    return false;
+                }
+                progress.Observe(plan);
+                GoalCount=progress.Goals.Length;
+                if (!progress.Monitor && progress.Idle > 5)
+                {
+                    if (!InteractiveQuestions) throw new UserError("多次观察仍没有进展，请补充目标或检查应用");
+                    Question = "还没有看到预期结果。要继续等这个页面更新吗？";
+                    return false;
+                }
+            }
+            previous = plan.Describe();
+            if(plan.Action=="navigate")
+            {
+                await Navigate(plan,version,token);
+                return false;
+            }
+            if(plan.Action=="open")
+            {
+                if(independent==null || !AutoTools) throw new InvalidAction();
+                await LocateTool(plan,version,token);
+                return false;
+            }
+            if (plan.FileName!=null && (independent==null || !(View is IIsolatedSource)))
+                throw new UserError("文件操作需要独立模式和已识别的文件夹窗口。");
+            if (plan.Action == "fill" && (independent == null || !(View is IIsolatedSource) || !media.HasPinnedOffice))
+            {
+                if (independent != null) throw new TargetChanged("请先定位到目标输入框，再输入");
+                throw new UserError("该动作只适用于独立模式的固定文档。");
+            }
+            bool blocked=plan.Action=="done" && independent!=null && plan.Evidence.Length==0 && TaskProgress.ReportsBlock(plan.Note);
+            if (independent!=null && InteractiveQuestions && (plan.Action=="ask" || blocked) &&
+                progress.RecheckQuestion(plan.Note,cachedHints+"\n"+observedText))
+            {
+                previous="尚未向用户提问。重新检查当前窗口、可见控件、已完成步骤和可用工具。优先自己定位，未看到拒绝信息不能说无权限。不要猜点或重复提交。仍有歧义时直接问用户缺少的具体信息。";
+                hintFrame=null;
+                recognizedImage=null;
+                settleMs=120;
+                stalled=0;
+                RecoveryCount++;
+                State(Phase.Watching,"正在重新检查窗口和可用控件");
+                return false;
+            }
+            if(blocked) throw new UserError("未能核实任务结果 · "+plan.Note);
+            if (plan.Action == "done")
+            {
+                string titles = current.ForegroundTitle;
+                if (View is IIsolatedSource && current.Surfaces != null && current.Surfaces.Length > 0)
+                    titles = String.Join("\n", Array.ConvertAll(current.Surfaces,s=>s.Title));
+                string visible = titles + "\n" + Ocr.EvidenceText(observedText,current.Area.Height) + "\n" +
+                    System.Text.RegularExpressions.Regex.Replace(cachedHints, @" x=\d+ y=\d+"," ");
+                if (independent != null && plan.Evidence.Length > 0 && observedText.Length == 0 &&
+                    visible.IndexOf(plan.Evidence,StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    // Local verification only. Do not send OCR results when hints are disabled.
+                    visible += "\n" + Ocr.EvidenceText(await ReadText(current,version,token),current.Area.Height);
+                    Check(version,token);
+                }
+                if (independent != null && View is IIsolatedSource && !await StillCurrent(current,sampler,version,token))
+                {
+                    previous = "核对期间窗口发生变化，请根据新画面核对结果。不要重复已提交的操作。";
+                    independent.Reset();
+                    if (pointer != null) pointer.Dismiss();
+                    stalled = 0;
+                    if (++changedResults >= 2) await WaitForQuiet(sampler,version,token);
+                    return false;
+                }
+                if(independent!=null)
+                {
+                    string issue;
+                    if(!progress.Verify(plan,visible,current.Surfaces,out issue,Web==null?"":TaskBrowser.CheckReport(plan,cachedHints,task)))
+                    {
+                        if (InteractiveQuestions && progress.Rejected >= 2)
+                        {
+                            Question = issue + "。应该以哪段文字或哪个窗口的变化为准？";
+                            return false;
+                        }
+                        previous=issue+"。不要重复提交，请重新核实。";
+                        State(Phase.Watching,"重新核对 · "+issue);
+                        hintFrame=null; settleMs=300; RecoveryCount++;
+                        return false;
+                    }
+                    if(progress.Evidence.Length>0) VerifiedSignals++;
+                }
+                if(ConversationEnabled) history.Remember(settings,View as WindowSource,current.Surfaces,Web,task,plan.Note,0,cachedHints);
+                Completed = true;
+                State(Phase.Done, plan.Note.Length == 0 ? "已完成" : "已完成 · " + plan.Note);
+                return true;
+            }
+            changedResults = 0;
+            if (plan.Action == "ask")
+            {
+                Question = !String.IsNullOrWhiteSpace(plan.Note) && plan.Note != "请补充目标" ? plan.Note : "你希望我在哪个窗口、对哪个对象做什么？";
+                if (InteractiveQuestions) return false;
+                if (overlay != null) overlay.ShowMark(null, Question, MarkArea(current,plan));
+                State(Phase.Asking, Question);
+                return true;
+            }
+            if (plan.Note.Length > 0) Say("模型：" + plan.Note);
+            if (plan.IsAnnotation)
+            {
+                if (overlay != null) overlay.ShowMark(plan, plan.Note, MarkArea(current,plan));
+                State(Phase.Watching, plan.Describe());
+                previous += "（已展示）" + plan.Note;
+                await Task.Delay(450, token);
+                return false;
+            }
+            if (plan.IsInput && settings.ControlMode == ControlMode.Guide)
+            {
+                gate.Takeover();
+                if (overlay != null) overlay.ShowMark(plan, previous + " " + plan.Note, current.Area);
+                State(Phase.Paused, "指导 · " + previous);
+                return false;
+            }
+
+            if (independent != null) return await IndependentStep(plan,current,sampler,version,token);
+            ClearOverlay();
+            IntPtr target = IntPtr.Zero;
+            if (plan.IsInput && plan.HasPoint)
+                target = Win32.TargetWindow(Coords.PointIn(current.Area, plan.X, plan.Y));
+            if (plan.IsInput && !ValidTarget(current, plan, target))
+            {
+                TakeOver("窗口或焦点变化");
+                return false;
+            }
+            if (plan.IsInput && plan.Fingerprint() == lastInput && current.DataUrl == lastImage &&
+                (plan.Action == "type" || repeated >= 2))
+            {
+                TakeOver("画面没有变化，已拦截重复操作");
+                return false;
+            }
+            if (Safety.NeedsReview(settings.ControlMode, plan, task))
+            {
+                if (overlay != null && plan.HasPoint) overlay.ShowMark(plan, plan.Note, current.Area);
+                ReviewTarget = current.Foreground;
+                string targetName = plan.HasPoint ? Win32.WindowTitle(target) : current.ForegroundTitle;
+                var pending = new TaskCompletionSource<bool>();
+                confirmation = pending;
+                bool yes;
+                try
+                {
+                    State(Phase.Confirming, "仅允许本次操作？\n\n" + previous +
+                        "\n操作窗口  " + (targetName.Length == 0 ? "无标题窗口" : targetName) + "\n屏幕  " +
+                        (settings.Display.Length == 0 ? "整个桌面" : settings.Display) +
+                        "\n任务  " + task + "\n模型说明  " + plan.Note);
+                    yes = await pending.Task;
+                }
+                finally { confirmation = null; ClearOverlay(); }
+                Check(version, token);
+                if (!yes) { TakeOver("已拒绝"); return false; }
+                if (!ValidTarget(current, plan, target) || (plan.HasPoint && Win32.WindowTitle(target) != targetName))
+                { TakeOver("审阅目标变化"); return false; }
+            }
+            Check(version, token);
+            State(Phase.Acting, plan.Note.Length == 0 ? previous : plan.Note);
+            if (overlay != null && plan.IsInput && plan.HasPoint) overlay.Pulse(plan,current.Area);
+            await Task.Run(delegate
+            {
+                Check(version, token);
+                if (plan.IsInput && !ValidTarget(current, plan, target)) throw new UserError("目标已变化，已取消本次操作");
+                ExecuteInput(plan, current.Area, delegate {
+                    Check(version, token);
+                    if (plan.HasPoint && plan.Action != "drag" && plan.IsInput &&
+                        target != Win32.TargetWindow(Coords.PointIn(current.Area, plan.X, plan.Y)))
+                        throw new UserError("点击目标已改变，已停止。");
+                    if (!plan.HasPoint && plan.IsInput && (current.Foreground != Win32.GetForegroundWindow() ||
+                        (current.Focus != IntPtr.Zero && current.Focus != ControlHints.Focus(current.Foreground))))
+                        throw new UserError("输入焦点已改变，已停止。");
+                });
+            }, token);
+            Check(version, token);
+            if (plan.IsInput)
+            {
+                repeated = plan.Fingerprint() == lastInput && current.DataUrl == lastImage ? repeated + 1 : 1;
+                lastInput = plan.Fingerprint();
+                lastImage = current.DataUrl;
+            }
+            return false;
+        }
+
+        bool ValidTarget(ScreenFrame frame, Plan plan, IntPtr target)
+        {
+            if (View.Area != frame.Area || frame.Foreground != Win32.GetForegroundWindow()) return false;
+            if (plan.HasPoint)
+                return target != IntPtr.Zero && !Win32.OwnWindow(target) &&
+                    target == Win32.TargetWindow(Coords.PointIn(frame.Area, plan.X, plan.Y));
+            return frame.Foreground != IntPtr.Zero && !Win32.OwnWindow(frame.Foreground) &&
+                (frame.Focus == IntPtr.Zero || frame.Focus == ControlHints.Focus(frame.Foreground)) &&
+                Win32.OnDisplay(frame.Foreground, settings.Display) && frame.ForegroundTitle == Win32.ForegroundTitle();
+        }
+
+        async Task<string> ReadText(ScreenFrame frame,int version,CancellationToken token)
+        {
+            if (recognizedImage == frame.DataUrl) return recognizedText;
+            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                var pending = Ocr.ReadFrameAsync(frame,settings.Locale,limit.Token);
+                for (int i=0;i<8 && !pending.IsCompleted;i++)
+                {
+                    await Task.WhenAny(pending,Task.Delay(35,token));
+                    if (revision != version || token.IsCancellationRequested) break;
+                }
+                if (!pending.IsCompleted) { limit.Cancel(); return ""; }
+                Check(version,token);
+                if (pending.Status != TaskStatus.RanToCompletion) return "";
+                recognizedImage = frame.DataUrl;
+                recognizedText = pending.Result.Length == 0 ? "" : "本帧文字中心 [x,y]，可能误读，请与画面核对。\n" + pending.Result;
+                return recognizedText;
             }
         }
 
         void Say(string text) { var handler = Message; if (handler != null) handler(text); }
         void State(Phase phase, string text) { var handler = StateChanged; if (handler != null) handler(phase, text); }
-        void ClearOverlay() { if (overlay != null) overlay.ClearMark(); }
-        void ShowOverlay(Plan plan, string text) { if (overlay != null) overlay.ShowMark(plan, text); }
+        void ClearOverlay()
+        {
+            if (pointer != null) pointer.Dismiss();
+            if (overlay != null) overlay.ClearMark();
+        }
     }
 }

@@ -9,46 +9,56 @@ namespace ComputerUse
     internal sealed class ExecutionGate
     {
         readonly object sync = new object();
-        bool paused;
+        TaskCompletionSource<bool> resumed;
 
-        public bool IsPaused { get { lock (sync) return paused; } }
+        public bool IsPaused { get { lock (sync) return resumed != null; } }
 
         public void Reset()
         {
-            lock (sync) paused = false;
+            TaskCompletionSource<bool> signal;
+            lock (sync) { signal = resumed; resumed = null; }
+            if (signal != null) signal.TrySetResult(true);
         }
 
         public bool TogglePause()
         {
+            TaskCompletionSource<bool> signal;
             lock (sync)
             {
-                paused = !paused;
-                return paused;
+                signal = resumed;
+                resumed = signal == null ? new TaskCompletionSource<bool>() : null;
             }
+            if (signal != null) signal.TrySetResult(true);
+            return signal == null;
         }
 
         public bool Takeover()
         {
             lock (sync)
             {
-                if (paused) return false;
-                paused = true;
+                if (resumed != null) return false;
+                resumed = new TaskCompletionSource<bool>();
                 return true;
             }
         }
 
         public async Task WaitAsync(CancellationToken token)
         {
-            while (IsPaused) await Task.Delay(80, token);
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                TaskCompletionSource<bool> signal;
+                lock (sync) signal = resumed;
+                if (signal == null) return;
+                var cancelled = new TaskCompletionSource<bool>();
+                using (token.Register(() => cancelled.TrySetResult(true)))
+                    await Task.WhenAny(signal.Task, cancelled.Task).ConfigureAwait(false);
+            }
         }
 
         public void WaitBlocking(CancellationToken token)
         {
-            while (IsPaused)
-            {
-                token.ThrowIfCancellationRequested();
-                Thread.Sleep(40);
-            }
+            WaitAsync(token).GetAwaiter().GetResult();
         }
     }
 }

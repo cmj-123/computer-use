@@ -11,33 +11,42 @@ namespace ComputerUse
         readonly TextBox input;
         readonly Action<string> submit;
 
-        public PromptWindow(Action<string> submit)
+        public PromptWindow(Action<string> submit, string feedback = null)
         {
             this.submit = submit;
-            Title = "Computer Use";
-            Width = 380; Height = 128;
+            bool reading = feedback != null;
+            Title = reading ? "最近反馈" : "多行文字输入";
+            Width = 400; Height = reading ? 290 : 218;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Background = Brushes.White;
-            Foreground = Brushes.Black;
+            Dialogs.Style(this);
             ResizeMode = ResizeMode.NoResize;
-            var panel = new DockPanel { Margin = new Thickness(12) };
-            input = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 48, Padding = new Thickness(8) };
-            input.KeyDown += Input_KeyDown;
-            DockPanel.SetDock(input, Dock.Top);
-            panel.Children.Add(input);
-            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0) };
-            var cancel = new Button { Content = "取消", Foreground = Brushes.Black, Width = 70, Margin = new Thickness(0, 0, 8, 0) };
+            var panel = new DockPanel { Margin = new Thickness(15) };
+            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 12, 0, 0) };
+            DockPanel.SetDock(row, Dock.Bottom);
+            panel.Children.Add(row);
+            var cancel = new Button { Content = reading ? "关闭" : "取消", Width = 75, IsCancel = true };
             cancel.Click += delegate { Close(); };
-            var send = new Button { Content = "执行", Foreground = Brushes.Black, Width = 70 };
-            send.Click += delegate { Submit(); };
-            row.Children.Add(cancel); row.Children.Add(send); panel.Children.Add(row);
+            row.Children.Add(cancel);
+            if (!reading)
+            {
+                var send = new Button { Content = "提交", Tag = "Primary", Width = 75, Margin = new Thickness(8,0,0,0) };
+                send.Click += delegate { Submit(); };
+                row.Children.Add(send);
+            }
+            input = new TextBox { Text = feedback ?? "", IsReadOnly = reading, AcceptsReturn = true, MaxLength = 4000,
+                TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = Brushes.Transparent,
+                FocusVisualStyle = null, BorderThickness = new Thickness(0), FontSize = 14 };
+            input.KeyDown += Input_KeyDown;
+            panel.Children.Add(new Border { CornerRadius = new CornerRadius(12), Background = Brushes.White,
+                Padding = new Thickness(10), BorderBrush = Brushes.Gainsboro, BorderThickness = new Thickness(1), Child = input });
             Content = panel;
             Loaded += delegate { input.Focus(); };
         }
 
         void Input_KeyDown(object sender, KeyEventArgs e)
         {
-            if (e.Key == Key.Enter && Keyboard.Modifiers != ModifierKeys.Shift)
+            if (e.Key == Key.Escape) { e.Handled = true; Close(); return; }
+            if (!input.IsReadOnly && e.Key == Key.Enter && Keyboard.Modifiers != ModifierKeys.Shift)
             {
                 e.Handled = true;
                 Submit();

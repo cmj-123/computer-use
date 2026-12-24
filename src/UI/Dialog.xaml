@@ -1,0 +1,31 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Style TargetType="Button">
+    <Setter Property="Background" Value="#E8EDF3"/>
+    <Setter Property="Foreground" Value="#252B32"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="MinHeight" Value="33"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="Template"><Setter.Value>
+      <ControlTemplate TargetType="Button">
+        <Border x:Name="Edge" CornerRadius="16" Background="{TemplateBinding Background}" BorderThickness="1.5" Padding="10,4">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Edge" Property="BorderBrush" Value="#7491B5"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Edge" Property="Background" Value="#D6DFEA"/></Trigger>
+          <Trigger Property="Tag" Value="Primary">
+            <Setter TargetName="Edge" Property="Background" Value="#24292F"/><Setter Property="Foreground" Value="#FFFFFF"/>
+          </Trigger>
+          <MultiTrigger>
+            <MultiTrigger.Conditions><Condition Property="Tag" Value="Primary"/><Condition Property="IsMouseOver" Value="True"/></MultiTrigger.Conditions>
+            <Setter TargetName="Edge" Property="Background" Value="#3A4553"/>
+          </MultiTrigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="Edge" Property="Opacity" Value=".77"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Edge" Property="Opacity" Value=".48"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value></Setter>
+  </Style>
+</ResourceDictionary>
